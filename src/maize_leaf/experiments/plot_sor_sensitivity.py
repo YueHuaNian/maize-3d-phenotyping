@@ -113,9 +113,9 @@ def main(argv=None):
 
     # Panel (c): Isolated vs Clustered recall as a function of k (using med_mad a=3.5 & pcl_std a=1.5)
     ax = axes[1, 0]
-    for m, p_fix, col, ls in [
-        ("med_mad", 3.5, "#D55E00", "-"),
-        ("pcl_std", 1.5, "#0072B2", "-"),
+    for m, p_fix, col in [
+        ("med_mad", 3.5, "#D55E00"),
+        ("pcl_std", 1.5, "#0072B2"),
     ]:
         sub = sorted([r for r in rows if r["method"] == m and abs(r["param"] - p_fix) < 1e-6],
                      key=lambda x: x["k"])

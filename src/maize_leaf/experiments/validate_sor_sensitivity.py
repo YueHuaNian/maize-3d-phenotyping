@@ -14,8 +14,6 @@ across all 14 plants / 90 leaves in dataset/:
 Original dataset/ and outputs/maize_v2/ are strictly read-only.
 """
 import argparse
-from concurrent.futures import ProcessPoolExecutor
-import csv
 import os
 from pathlib import Path
 import time
@@ -34,10 +32,10 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from maize_leaf.geometry import clean_leaf_points, fit_stem_centerline
-from maize_leaf.io import discover, load_pair, write_json
+from maize_leaf.io import discover, load_pair, write_csv, write_json
 from maize_leaf.pipeline import calibrate_dataset_prior
-from maize_leaf.quality import surface_support_diagnostics
-from maize_leaf.surface import MaizeLeafModel, ModelConfig, fit_leaf
+from maize_leaf.experiments import denoising
+from maize_leaf.surface import MaizeLeafModel, ModelConfig
 
 
 K_VALUES = [6, 8, 10, 12, 16, 20, 24, 30, 40, 50]
@@ -184,6 +182,18 @@ def inject_realistic_outliers(pts, nrm, spacing, radius, rng, iso_frac=0.02, clu
     return all_pts, all_nrm, gt_type
 
 
+def _fragment_distance_sums(points, labels, k_max):
+    """Cache cumulative neighbor distances for the full k sweep."""
+    fragments = []
+    for label in np.unique(labels):
+        idx = np.flatnonzero(labels == label)
+        part = points[idx]
+        k = min(k_max + 1, len(part))
+        distances = cKDTree(part).query(part, k=k)[0][:, 1:]
+        fragments.append((idx, np.cumsum(distances, axis=1)))
+    return fragments
+
+
 def precompute_leaf_records(input_root, ref_model_root, seed=2026):
     """读取叶片并预计算参考尺度、扰动和后续参数扫描所需数据。
 
@@ -233,15 +243,7 @@ def precompute_leaf_records(input_root, ref_model_root, seed=2026):
             clean_inlier_mask = (d_surf_sp <= 2.0) if d_surf_sp is not None else np.ones(len(p_cl), dtype=bool)
             nat_outlier_mask = (d_surf_sp > 5.0) if d_surf_sp is not None else np.zeros(len(p_cl), dtype=bool)
 
-            # Precompute cumulative kNN distance sums per fragment on REAL points
-            real_frags = []
-            for lb in np.unique(frag_lbl):
-                idx = np.flatnonzero(frag_lbl == lb)
-                pts_f = p_cl[idx]
-                k_q = min(k_max + 1, len(pts_f))
-                dists = cKDTree(pts_f).query(pts_f, k=k_q)[0][:, 1:]
-                csum = np.cumsum(dists, axis=1)
-                real_frags.append((idx, csum))
+            real_frags = _fragment_distance_sums(p_cl, frag_lbl, k_max)
 
             # Level 2: inject realistic isolated + clustered outliers onto p_cl
             noisy_pts, noisy_nrm, gt_type = inject_realistic_outliers(
@@ -249,9 +251,9 @@ def precompute_leaf_records(input_root, ref_model_root, seed=2026):
             )
             # Run single-pass cluster extraction on noisy_pts (tracks which injected points survived clustering)
             # Also evaluate current_impl on noisy_pts directly
-            pn_cl, nn_cl, fn_lbl, _, _ = extract_clusters_once(noisy_pts, noisy_nrm)
+            pn_cl, _, fn_lbl, _, _ = extract_clusters_once(noisy_pts, noisy_nrm)
             # Map pn_cl back to noisy_pts indices (exact match)
-            match_d, match_i = cKDTree(noisy_pts).query(pn_cl)
+            _, match_i = cKDTree(noisy_pts).query(pn_cl)
             gt_after_cl = gt_type[match_i]
             is_clean_inlier_n = np.zeros(len(pn_cl), dtype=bool)
             is_tip10_clean_n = np.zeros(len(pn_cl), dtype=bool)
@@ -264,14 +266,7 @@ def precompute_leaf_records(input_root, ref_model_root, seed=2026):
             pn_cur, _ = clean_leaf_points(noisy_pts, noisy_nrm)
             keep_cur_noisy = cKDTree(pn_cur).query(pn_cl)[0] < 1e-12
 
-            noisy_frags = []
-            for lb in np.unique(fn_lbl):
-                idx = np.flatnonzero(fn_lbl == lb)
-                pts_f = pn_cl[idx]
-                k_q = min(k_max + 1, len(pts_f))
-                dists = cKDTree(pts_f).query(pts_f, k=k_q)[0][:, 1:]
-                csum = np.cumsum(dists, axis=1)
-                noisy_frags.append((idx, csum))
+            noisy_frags = _fragment_distance_sums(pn_cl, fn_lbl, k_max)
 
             leaves.append({
                 "plant": plant_name,
@@ -303,6 +298,23 @@ def precompute_leaf_records(input_root, ref_model_root, seed=2026):
     return leaves
 
 
+def _keep_mask(leaf, sample, size, method, k, param):
+    if method == "current_impl":
+        return leaf[f"keep_cur_{sample}"]
+    keep = np.ones(size, dtype=bool)
+    if method == "no_sor":
+        return keep
+    for idx, csum in leaf[f"{sample}_frags"]:
+        if len(idx) < 20:
+            continue
+        k_eff = min(k, csum.shape[1])
+        mean_d = csum[:, k_eff - 1] / k_eff
+        sub = sor_mask_from_mean_d(mean_d, method, param)
+        if int(np.sum(sub)) >= max(15, int(0.75 * len(idx))):
+            keep[idx] = sub
+    return keep
+
+
 def eval_config_level1_level2(leaves, method, k, param):
     """对一个 SOR 配置评价原始点保留与受控离群点检出。
 
@@ -329,22 +341,7 @@ def eval_config_level1_level2(leaves, method, k, param):
     for lf in leaves:
         n_cl = lf["n_cl"]
         # --- Level 1 (unperturbed real scan) ---
-        if method == "current_impl":
-            keep_r = lf["keep_cur_real"]
-        elif method == "no_sor":
-            keep_r = np.ones(n_cl, dtype=bool)
-        else:
-            keep_r = np.ones(n_cl, dtype=bool)
-            for idx, csum in lf["real_frags"]:
-                if len(idx) < 20:
-                    continue
-                k_eff = min(k, csum.shape[1])
-                mean_d = csum[:, k_eff - 1] / k_eff
-                sub = sor_mask_from_mean_d(mean_d, method, param)
-                if int(np.sum(sub)) >= max(15, int(0.75 * len(idx))):
-                    keep_r[idx] = sub
-
-        rem_r = ~keep_r
+        rem_r = ~_keep_mask(lf, "real", n_cl, method, k, param)
         l1_tot += n_cl
         l1_rem += int(np.sum(rem_r))
         l1_leaf_rem_fracs.append(float(np.mean(rem_r)))
@@ -366,22 +363,7 @@ def eval_config_level1_level2(leaves, method, k, param):
         # --- Level 2 (controlled noise injection) ---
         gt = lf["gt_after_cl"]
         n_n = len(gt)
-        if method == "current_impl":
-            keep_n = lf["keep_cur_noisy"]
-        elif method == "no_sor":
-            keep_n = np.ones(n_n, dtype=bool)
-        else:
-            keep_n = np.ones(n_n, dtype=bool)
-            for idx, csum in lf["noisy_frags"]:
-                if len(idx) < 20:
-                    continue
-                k_eff = min(k, csum.shape[1])
-                mean_d = csum[:, k_eff - 1] / k_eff
-                sub = sor_mask_from_mean_d(mean_d, method, param)
-                if int(np.sum(sub)) >= max(15, int(0.75 * len(idx))):
-                    keep_n[idx] = sub
-
-        pred_out = ~keep_n
+        pred_out = ~_keep_mask(lf, "noisy", n_n, method, k, param)
         is_inj = gt > 0
         is_iso = gt == 1
         is_clu = gt == 2
@@ -412,18 +394,10 @@ def eval_config_level1_level2(leaves, method, k, param):
         ps[2] += l_tn
         ps[3] += l_fn
 
-    def _f1_mcc(tp_, fp_, tn_, fn_):
-        """由混淆计数计算去噪的 F1 和 MCC 指标。"""
-        prec = tp_ / max(tp_ + fp_, 1)
-        rec = tp_ / max(tp_ + fn_, 1)
-        f1 = 2.0 * prec * rec / max(prec + rec, 1e-12)
-        denom = float((tp_ + fp_) * (tp_ + fn_) * (tn_ + fp_) * (tn_ + fn_))
-        mcc = (tp_ * tn_ - fp_ * fn_) / np.sqrt(denom) if denom > 0 else 0.0
-        return prec, rec, f1, float(mcc)
-
-    prec, rec, f1, mcc = _f1_mcc(tp, fp, tn, fn)
-    plant_f1s = [_f1_mcc(*v)[2] for v in plant_stats.values()]
-    plant_mccs = [_f1_mcc(*v)[3] for v in plant_stats.values()]
+    prec, rec, f1, mcc = denoising.f1_mcc(tp, fp, tn, fn)
+    scores = [denoising.f1_mcc(*v) for v in plant_stats.values()]
+    plant_f1s = [v[2] for v in scores]
+    plant_mccs = [v[3] for v in scores]
 
     return {
         "method": method,
@@ -469,19 +443,9 @@ def select_best_candidates(grid_rows):
 
 
 def fit_leaf_with_custom_sor(points, stem, normals, prior, cfg, leaf_id, method, k, param):
-    """先用候选 SOR 清洗，再临时绕过主流程重复滤波。
-
-    Run fit_leaf by pre-cleaning with custom SOR and temporarily bypassing internal SOR."""
-    import maize_leaf.surface as surf_mod
-
+    """Fit a leaf after a single pass of the candidate SOR filter."""
     cleaned_p, cleaned_n = apply_sor_to_points(points, normals, method, k, param)
-    orig_clean = surf_mod.clean_leaf_points
-    try:
-        surf_mod.clean_leaf_points = lambda pts, nrm=None: (pts, nrm)
-        res = fit_leaf(cleaned_p, stem, normals=cleaned_n, prior=prior, cfg=cfg, leaf_id=leaf_id)
-    finally:
-        surf_mod.clean_leaf_points = orig_clean
-    return res, cleaned_p
+    return denoising.fit_filtered_leaf(cleaned_p, stem, cleaned_n, prior, cfg, leaf_id)
 
 
 def _eval_l3a_one(args):
@@ -491,20 +455,7 @@ def _eval_l3a_one(args):
     label, method, k, param, noisy_pts, noisy_nrm, stem, leaf_id, clean_pts, ref_len, ref_wid, ref_area, prior, cfg = args
     try:
         res, _ = fit_leaf_with_custom_sor(noisy_pts, stem, noisy_nrm, prior, cfg, leaf_id, method, k, param)
-        model = res["model"]
-        sv, _ = model.mesh_grid(220, 61)
-        s_pts = model.evaluate(sv)
-        d_to_surf = cKDTree(s_pts).query(clean_pts)[0]
-        return (
-            label, True,
-            float(np.quantile(d_to_surf, 0.95)),
-            float(np.sqrt(np.mean(d_to_surf ** 2))),
-            surface_support_diagnostics(model, clean_pts)["mean"],
-            100.0 * abs(res["traits"]["completed_length"] - ref_len) / max(ref_len, 1e-9),
-            100.0 * abs(res["traits"]["max_width"] - ref_wid) / max(ref_wid, 1e-9),
-            100.0 * abs(res["traits"]["surface_area"] - ref_area) / max(ref_area, 1e-9),
-            None,
-        )
+        return denoising.evaluate_perturbed(label, res, clean_pts, ref_len, ref_wid, ref_area)
     except Exception as e:
         return (label, False, None, None, None, None, None, None, str(e))
 
@@ -530,18 +481,9 @@ def _eval_l3b_one(args):
     label, method, k, param, plant, leaf_id, raw_pts, raw_nrm, stem, clean_ref, prior, cfg = args
     try:
         res, _ = fit_leaf_with_custom_sor(raw_pts, stem, raw_nrm, prior, cfg, leaf_id, method, k, param)
-        model = res["model"]
-        sv, _ = model.mesh_grid(220, 61)
-        s_pts = model.evaluate(sv)
-        s_tree = cKDTree(s_pts)
-        d_raw = s_tree.query(raw_pts)[0]
-        d_clean = s_tree.query(clean_ref)[0]
         return (
             label, plant, leaf_id, True,
-            float(np.quantile(d_raw, 0.95)),
-            float(np.quantile(d_clean, 0.95)),
-            float(np.median(d_clean)),
-            surface_support_diagnostics(model, clean_ref)["mean"],
+            *denoising.scan_metrics(res["model"], raw_pts, clean_ref),
             float(res["traits"]["observed_length"]),
             float(res["traits"]["max_width"]),
             float(res["traits"]["surface_area"]),
@@ -551,132 +493,43 @@ def _eval_l3b_one(args):
         return (label, plant, leaf_id, False, None, None, None, None, None, None, None, str(e))
 
 
+_CANDIDATE_FIELDS = ("label", "method", "k", "param")
+
+
 def run_level3_validation(leaves, candidates, input_root, workers=8):
     """按植株分层评价含噪叶片的端到端重建误差。
 
     Level 3A (noisy plant-stratified 14-leaf reconstruction) in parallel."""
     pairs = discover(input_root)
-    prior, n_cal = calibrate_dataset_prior(pairs)
+    prior, _ = calibrate_dataset_prior(pairs)
     cfg = ModelConfig(nu=90, nv=25, allow_tip_completion=True)
-
-    # Select 1 representative leaf per plant (largest point count in each plant)
-    by_plant = {}
-    for lf in leaves:
-        by_plant.setdefault(lf["plant"], []).append(lf)
-    rep_leaves = [max(by_plant[pl], key=lambda x: x["n_cl"]) for pl in sorted(by_plant)]
-
-    t_ref = time.time()
-    ref_jobs = []
-    clean_pts_map = {}
-    for lf in rep_leaves:
-        key = (lf["plant"], lf["leaf_id"])
-        c_pts = lf["p_cl"][lf["clean_inlier_mask"]]
-        c_nrm = lf["n_cl_arr"][lf["clean_inlier_mask"]] if lf["n_cl_arr"] is not None else None
-        clean_pts_map[key] = c_pts
-        ref_jobs.append((key, c_pts, c_nrm, lf["stem"], lf["leaf_id"], prior, cfg))
-
-    ref_fits = {}
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        for key, val in ex.map(_eval_ref_one, ref_jobs):
-            val["clean_pts"] = clean_pts_map[key]
-            ref_fits[key] = val
-    print(f"  Computed {len(ref_fits)} clean reference fits in {time.time() - t_ref:.1f}s (workers={workers})", flush=True)
-
-    # --- Level 3A: Noisy 14-leaf end-to-end reconstruction ---
-    l3a_summary = []
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        for label, method, k, param in candidates:
-            t0 = time.time()
-            jobs = []
-            for lf in rep_leaves:
-                key = (lf["plant"], lf["leaf_id"])
-                ref = ref_fits[key]
-                jobs.append((
-                    label, method, k, param,
-                    lf["noisy_pts"], lf["noisy_nrm"], lf["stem"], lf["leaf_id"],
-                    ref["clean_pts"], ref["length"], ref["max_width"], ref["area"],
-                    prior, cfg,
-                ))
-            results = list(ex.map(_eval_l3a_one, jobs))
-            ok = [r for r in results if r[1]]
-            passed = len(ok)
-            failed = len(results) - passed
-            p95s = [r[2] for r in ok]
-            rmses = [r[3] for r in ok]
-            supports = [r[4] for r in ok]
-            len_errs = [r[5] for r in ok]
-            wid_errs = [r[6] for r in ok]
-            area_errs = [r[7] for r in ok]
-
-            rec = {
-                "label": label,
-                "method": method,
-                "k": k,
-                "param": param,
-                "n_leaves": len(rep_leaves),
-                "passed": passed,
-                "failed": failed,
-                "med_clean_p95": float(np.median(p95s)) if p95s else None,
-                "med_clean_rmse": float(np.median(rmses)) if rmses else None,
-                "med_support_mean": float(np.median(supports)) if supports else None,
-                "med_length_err_pct": float(np.median(len_errs)) if len_errs else None,
-                "med_width_err_pct": float(np.median(wid_errs)) if wid_errs else None,
-                "med_area_err_pct": float(np.median(area_errs)) if area_errs else None,
-                "p95_area_err_pct": float(np.quantile(area_errs, 0.95)) if area_errs else None,
-                "elapsed_s": round(time.time() - t0, 2),
-            }
-            l3a_summary.append(rec)
-            print(f"  [L3A] {label:20s}: pass={passed:2d}/{len(rep_leaves)}, "
-                  f"rmse={rec['med_clean_rmse']:.5f}, p95={rec['med_clean_p95']:.5f}, "
-                  f"supp={rec['med_support_mean']:.5f}, "
-                  f"len={rec['med_length_err_pct']:.2f}%, wid={rec['med_width_err_pct']:.2f}%, "
-                  f"area={rec['med_area_err_pct']:.2f}% (p95={rec['p95_area_err_pct']:.2f}%) [{rec['elapsed_s']}s]",
-                  flush=True)
-
-    return l3a_summary, prior, cfg
+    representatives = denoising.representative_leaves(leaves, lambda leaf: leaf["n_cl"])
+    ref_jobs, noisy_inputs = [], {}
+    for leaf in representatives:
+        key = leaf["plant"], leaf["leaf_id"]
+        mask = leaf["clean_inlier_mask"]
+        normals = leaf["n_cl_arr"]
+        clean_normals = normals[mask] if normals is not None else None
+        ref_jobs.append((key, leaf["p_cl"][mask], clean_normals, leaf["stem"], leaf["leaf_id"], prior, cfg))
+        noisy_inputs[key] = leaf["noisy_pts"], leaf["noisy_nrm"]
+    summary = denoising.run_perturbed(
+        ref_jobs, noisy_inputs, candidates, _CANDIDATE_FIELDS, _eval_ref_one, _eval_l3a_one,
+        workers, label_width=20,
+    )
+    return summary, prior, cfg
 
 
 def run_level3b_full90(leaves, finalists, prior, cfg, workers=8):
     """对全量原始叶扫描并行执行最终候选重建审计。
 
     Level 3B: Full 90-leaf unperturbed real-scan audit in parallel."""
-    l3b_summary = []
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        for label, method, k, param in finalists:
-            t0 = time.time()
-            jobs = [
-                (label, method, k, param, lf["plant"], lf["leaf_id"],
-                 lf["raw_pts"], lf["raw_nrm"], lf["stem"], lf["p_cl"][lf["clean_inlier_mask"]], prior, cfg)
-                for lf in leaves
-            ]
-            results = list(ex.map(_eval_l3b_one, jobs))
-            ok = [r for r in results if r[3]]
-            failed_list = [f"{r[1]}_L{r[2]}: {r[11]}" for r in results if not r[3]]
-            passed = len(ok)
-            rec = {
-                "label": label,
-                "method": method,
-                "k": k,
-                "param": param,
-                "n_leaves": len(leaves),
-                "passed": passed,
-                "failed": len(failed_list),
-                "failed_details": failed_list[:5],
-                "med_raw_p95": float(np.median([r[4] for r in ok])) if ok else None,
-                "med_clean_p95": float(np.median([r[5] for r in ok])) if ok else None,
-                "med_clean_median": float(np.median([r[6] for r in ok])) if ok else None,
-                "med_support_clean": float(np.median([r[7] for r in ok])) if ok else None,
-                "med_obs_length": float(np.median([r[8] for r in ok])) if ok else None,
-                "med_max_width": float(np.median([r[9] for r in ok])) if ok else None,
-                "med_surface_area": float(np.median([r[10] for r in ok])) if ok else None,
-                "elapsed_s": round(time.time() - t0, 2),
-            }
-            l3b_summary.append(rec)
-            print(f"  [L3B 90-leaf] {label:20s}: pass={passed:2d}/90, "
-                  f"raw_p95={rec['med_raw_p95']:.6f}, clean_p95={rec['med_clean_p95']:.6f}, "
-                  f"supp={rec['med_support_clean']:.6f}, len={rec['med_obs_length']:.5f}, "
-                  f"area={rec['med_surface_area']:.6f} [{rec['elapsed_s']}s]", flush=True)
-    return l3b_summary
+    inputs = [
+        (leaf["plant"], leaf["leaf_id"], leaf["raw_pts"], leaf["raw_nrm"], leaf["stem"],
+         leaf["p_cl"][leaf["clean_inlier_mask"]], prior, cfg)
+        for leaf in leaves
+    ]
+    summary, _ = denoising.run_scans(inputs, finalists, _CANDIDATE_FIELDS, _eval_l3b_one, workers)
+    return summary
 
 
 def main(argv=None):
@@ -733,10 +586,7 @@ def main(argv=None):
     # Save Level 1 & 2 outputs immediately
     args.output.mkdir(parents=True, exist_ok=True)
     csv_path = args.output / "sor_grid_results.csv"
-    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(grid_rows[0].keys()))
-        w.writeheader()
-        w.writerows(grid_rows)
+    write_csv(csv_path, grid_rows)
 
     l3a_summary = []
     l3b_summary = []

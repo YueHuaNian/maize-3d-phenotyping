@@ -2,11 +2,14 @@
 
 Analytical mathematical verification tests for V2.0 Stage D traits and normal entropy."""
 import unittest
+from unittest.mock import Mock
 import numpy as np
 from scipy.interpolate import BSpline
 
 from maize_leaf.entropy import (
     equal_area_bin_centers,
+    model_pitch_entropies,
+    model_pitch_entropy,
     normal_hemisphere_entropy,
     surface_pitch_entropy_from_grid,
 )
@@ -159,6 +162,15 @@ class StageDMathTraitsTests(unittest.TestCase):
             vecs = equal_area_bin_centers(n_bins=nb)
             self.assertEqual(len(vecs), nb)
             self.assertAlmostEqual(normal_hemisphere_entropy(vecs, np.ones(nb), n_bins=nb), 1.0, places=10)
+
+    def test_pitch_resolutions_share_one_sampling_pass(self):
+        model = Mock(length=1.0)
+        model.evaluate.side_effect = lambda sv: np.column_stack((sv, sv[:, 0] ** 2))
+        counts = (6, 12, 24)
+        values, mean = model_pitch_entropies(model, counts)
+        model.evaluate.assert_called_once()
+        for bins, value in zip(counts, values):
+            self.assertEqual((value, mean), model_pitch_entropy(model, n_bins=bins))
 
     def test_pitch_entropy_roll_invariance_and_arch_growth(self):
         # Straight planar blade at exact +40 deg pitch with strong 60 deg lateral roll -> H_pit == 0.0

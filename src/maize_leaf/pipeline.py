@@ -1,11 +1,10 @@
 """串联数据发现、逐株拟合、质量检查与结果导出。
 
 Batch modeling pipeline with empirical prior calibration and export."""
-import csv
 from pathlib import Path
 import numpy as np
 from .geometry import build_normal_aligned_frame, clean_leaf_points, extract_midrib, fit_stem_centerline
-from .io import discover, load_pair, write_json, write_obj, write_ply
+from .io import discover, load_pair, write_csv, write_json, write_obj, write_ply
 from .morphology import MaizeShapePrior, calibrate_prior_from_leaves, extract_width_profile, fit_dornbusch_blade
 from .surface import COLORS, REGIONS, ModelConfig, fit_leaf
 from .viz import ensure_plotly_js, export_index_html, export_leaf_html, export_plant_html, save_static_plot
@@ -128,13 +127,8 @@ def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_p
         "orientation_reversed_fraction", "scan_distance_median", "scan_distance_p95", "quality_passed",
         "surface_support_mean", "tps_training_points", "tip_completion_status",
     ]
-    with (out / "traits.csv").open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        for t in all_traits:
-            row = {k: t.get(k) for k in fields}
-            row.update(t["area_fractions"])
-            w.writerow(row)
+    rows = ({**{k: t.get(k) for k in fields}, **t["area_fractions"]} for t in all_traits)
+    write_csv(out / "traits.csv", rows, fields)
 
     export_index_html(out / "index.html", plants, all_traits)
     print(f"DONE {out.resolve()} | plants={len(plants)}, leaves={len(all_traits)}, prior_cal={n_cal}", flush=True)

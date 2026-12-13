@@ -27,9 +27,11 @@ import numpy as np
 from scipy.interpolate import BSpline
 from scipy.spatial import cKDTree
 
-from .entropy import mesh_normal_entropy, model_pitch_entropy
-from .geometry import fit_pspline_gcv, project_points_to_curve, unit
-from .surface import MaizeLeafModel, leaf_mesh_grid
+from .entropy import (
+    model_pitch_entropies, normal_hemisphere_entropy, surface_grid_quadrature, triangle_normals_and_areas,
+)
+from .geometry import fit_pspline_gcv
+from .surface import MaizeLeafModel
 
 
 # 五个方向的光暴露探测参数（历史兼容）：(名称, 天顶角, 方位角)。
@@ -81,13 +83,11 @@ def compute_turtle_sky_46_exposure(vertices, faces, face_leaf_ids, resolution=16
     dirs, w_soc, _ = build_turtle_sky_46()
     vis = np.empty(len(dirs), dtype=float)
     proj = np.empty(len(dirs), dtype=float)
-    tot_area = 0.0
+    normals, areas = triangle_normals_and_areas(vertices, faces)
+    tot_area = float(np.sum(areas))
     for i, d in enumerate(dirs):
-        tv, _, _ = rasterize_directional_exposure(vertices, faces, face_leaf_ids, d, resolution=resolution)
-        ta, pa = element_projected_area(vertices, faces, d)
-        tot_area = ta
-        vis[i] = tv
-        proj[i] = pa
+        vis[i], _, _ = rasterize_directional_exposure(vertices, faces, face_leaf_ids, d, resolution=resolution)
+        proj[i] = _projected_area(normals, areas, d)
     vis_w = float(np.sum(w_soc * vis))
     proj_w = float(np.sum(w_soc * proj))
     non_overlap = float(np.clip(vis_w / max(proj_w, 1e-12), 0.0, 1.0)) if proj_w > 1e-12 else 0.0
@@ -189,11 +189,11 @@ def midrib_pose_and_curvature(model, stem_curve, stem_bounds, stem_z_sign, n_sam
     """
     s_obs = np.linspace(0.0, model.length_obs, n_samples)
     m_obs = model.evaluate(np.column_stack([s_obs, np.zeros(n_samples)]))
-    c_obs, arc_obs, len_obs = _smooth_arc_centerline(m_obs)
+    c_obs, _, len_obs = _smooth_arc_centerline(m_obs)
 
     s_full = np.linspace(0.0, model.length, n_samples)
     m_full = model.evaluate(np.column_stack([s_full, np.zeros(n_samples)]))
-    c_full, arc_full, len_full = _smooth_arc_centerline(m_full)
+    c_full, _, len_full = _smooth_arc_centerline(m_full)
 
     # 在叶基 M(0) 处定义茎叶角。
     p_base = m_obs[0]
@@ -234,7 +234,7 @@ def midrib_pose_and_curvature(model, stem_curve, stem_bounds, stem_z_sign, n_sam
             k_total, k_mean = 0.0, 0.0
         return float(tip_gain), float(droop_ratio), float(straightness), k_total, k_mean
 
-    g_obs, d_obs, xi_obs, k_mid_obs, k_mean_obs = _pose_and_k(m_obs, c_obs, len_obs)
+    g_obs, d_obs, _, k_mid_obs, _ = _pose_and_k(m_obs, c_obs, len_obs)
     g_full, d_full, xi_full, k_mid_full, k_mean_full = _pose_and_k(m_full, c_full, len_full)
 
     return {
@@ -279,23 +279,7 @@ def _basal_surface_tangent_from_grid(xyz, s_vals, v_vals):
     """在基部叶面窗口对纵向切向及横向轴进行面积加权积分。
 
     Area-weighted 2D quadrature of unit longitudinal surface tangent S_s and lateral axis S_v."""
-    ds = np.gradient(xyz, s_vals, axis=0, edge_order=2)
-    dv = np.gradient(xyz, v_vals, axis=1, edge_order=2)
-    cross = np.cross(ds, dv)
-    jac = np.linalg.norm(cross, axis=2)  # 面积雅可比：纵向与横向偏导叉积的模。
-
-    # 构造 (s_vals, v_vals) 上的二维梯形求积权重。
-    ws = np.empty(len(s_vals), dtype=float)
-    ws[0] = 0.5 * (s_vals[1] - s_vals[0])
-    ws[-1] = 0.5 * (s_vals[-1] - s_vals[-2])
-    ws[1:-1] = 0.5 * (s_vals[2:] - s_vals[:-2])
-
-    wv = np.empty(len(v_vals), dtype=float)
-    wv[0] = 0.5 * (v_vals[1] - v_vals[0])
-    wv[-1] = 0.5 * (v_vals[-1] - v_vals[-2])
-    wv[1:-1] = 0.5 * (v_vals[2:] - v_vals[:-2])
-
-    dA = jac * ws[:, None] * wv[None, :]
+    ds, dv, dA = surface_grid_quadrature(xyz, s_vals, v_vals)
     total_a = max(float(np.sum(dA)), 1e-15)
     w = dA / total_a
 
@@ -545,17 +529,14 @@ def element_projected_area(vertices, faces, s_dir=(0.0, 0.0, 1.0)):
     """按各面元法向计算总曲面面积与指定方向投影面积。
 
     Compute true surface area A and element projected area A_proj = sum |n_f . s| A_f."""
+    normals, areas = triangle_normals_and_areas(vertices, faces)
+    return float(np.sum(areas)), _projected_area(normals, areas, s_dir)
+
+
+def _projected_area(normals, areas, s_dir):
     s = np.asarray(s_dir, dtype=float)
     s = s / max(float(np.linalg.norm(s)), 1e-12)
-    tri = vertices[faces]
-    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    twice_a = np.linalg.norm(cross, axis=1)
-    areas = 0.5 * twice_a
-    valid = areas > 1e-15
-    normals = cross[valid] / twice_a[valid, None]
-    total_area = float(np.sum(areas[valid]))
-    proj_area = float(np.sum(np.abs(normals @ s) * areas[valid]))
-    return total_area, proj_area
+    return float(np.sum(np.abs(normals @ s) * areas))
 
 
 def compute_canopy_radial_envelope(all_leaf_vertices, stem_sampled, n_bins=25, quantile=0.95):
@@ -596,6 +577,18 @@ def compute_canopy_radial_envelope(all_leaf_vertices, stem_sampled, n_bins=25, q
     return rows, z_min, z_max
 
 
+def _combine_leaf_meshes(meshes):
+    """Combine meshes while preserving the source leaf ID of each triangle."""
+    vertices, faces, ids = [], [], []
+    offset = 0
+    for lid, verts, triangles in meshes:
+        vertices.append(verts)
+        faces.append(triangles + offset)
+        ids.append(np.full(len(triangles), lid, dtype=np.int32))
+        offset += len(verts)
+    return np.vstack(vertices), np.vstack(faces), np.concatenate(ids)
+
+
 def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_nv=31,
                              margin_trim_frac=0.05, basal_span_frac=0.15,
                              zbuf_resolution=360, envelope_bins=25,
@@ -611,10 +604,8 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
     model_paths = sorted(leaves_dir.glob("leaf_*_model.npz"))
 
     leaf_records = []
-    plant_verts_list = []
-    plant_faces_list = []
-    plant_fids_list = []
-    v_offset = 0
+    plant_meshes = []
+    turtle_meshes = []
 
     for mpath in model_paths:
         stem_name = mpath.stem  # 从 leaf_01_model 形式的文件名解析叶片编号。
@@ -636,7 +627,9 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         )
 
         # 第二组表型：曲面面积、面元水平投影与单叶投影并集。
-        surf_area, proj_elem = element_projected_area(verts, faces, (0.0, 0.0, 1.0))
+        normals, areas = triangle_normals_and_areas(verts, faces)
+        surf_area = float(np.sum(areas))
+        proj_elem = _projected_area(normals, areas, (0.0, 0.0, 1.0))
         proj_ratio = proj_elem / max(surf_area, 1e-12)
         leaf_union_area, _, _ = rasterize_directional_exposure(
             verts, faces, np.full(len(faces), lid, dtype=np.int32),
@@ -651,12 +644,8 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         # 主要指标为纵向俯仰角香农熵，分箱数 B=6、12、24。
         # 对照指标为三维等立体角半球法向熵，分箱数 B=12、24、48。
         if include_entropy:
-            h_pit_b6, mean_pitch_deg = model_pitch_entropy(model, n_bins=6)
-            h_pit_b12, _ = model_pitch_entropy(model, n_bins=12)
-            h_pit_b24, _ = model_pitch_entropy(model, n_bins=24)
-            h_b12 = mesh_normal_entropy(verts, faces, n_bins=12)
-            h_b24 = mesh_normal_entropy(verts, faces, n_bins=24)
-            h_b48 = mesh_normal_entropy(verts, faces, n_bins=48)
+            (h_pit_b6, h_pit_b12, h_pit_b24), mean_pitch_deg = model_pitch_entropies(model, (6, 12, 24))
+            h_b12, h_b24, h_b48 = (normal_hemisphere_entropy(normals, areas, b) for b in (12, 24, 48))
         else:
             h_pit_b6 = h_pit_b12 = h_pit_b24 = mean_pitch_deg = float("nan")
             h_b12 = h_b24 = h_b48 = float("nan")
@@ -726,14 +715,12 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         }
         leaf_records.append(rec)
 
-        plant_verts_list.append(verts)
-        plant_faces_list.append(faces + v_offset)
-        plant_fids_list.append(np.full(len(faces), lid, dtype=np.int32))
-        v_offset += len(verts)
+        plant_meshes.append((lid, verts, faces))
+        if include_turtle46:
+            sv_t, faces_t = model.mesh_grid(55, 15)
+            turtle_meshes.append((lid, model.evaluate(sv_t), faces_t))
 
-    all_verts = np.vstack(plant_verts_list)
-    all_faces = np.vstack(plant_faces_list)
-    all_fids = np.concatenate(plant_fids_list)
+    all_verts, all_faces, all_fids = _combine_leaf_meshes(plant_meshes)
 
     # 计算整株按高度分层的径向包络 R(h)。
     env_rows, z_min, z_max = compute_canopy_radial_envelope(
@@ -765,19 +752,8 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
     turtle_totals = {}
     if include_turtle46:
         # 使用中等网格密度（55x15）在 46 方向光栅化，速度提升 5 倍且与高密网格相对差异 <0.3%。
-        t_verts_list, t_faces_list, t_fids_list = [], [], []
-        t_off = 0
-        for mpath in model_paths:
-            lid = int(mpath.stem.split("_")[1])
-            m_t = MaizeLeafModel.load(mpath)
-            sv_t, f_t = m_t.mesh_grid(55, 15)
-            v_t = m_t.evaluate(sv_t)
-            t_verts_list.append(v_t)
-            t_faces_list.append(f_t + t_off)
-            t_fids_list.append(np.full(len(f_t), lid, dtype=np.int32))
-            t_off += len(v_t)
         turtle_totals = compute_turtle_sky_46_exposure(
-            np.vstack(t_verts_list), np.vstack(t_faces_list), np.concatenate(t_fids_list),
+            *_combine_leaf_meshes(turtle_meshes),
             resolution=turtle_resolution,
         )
 

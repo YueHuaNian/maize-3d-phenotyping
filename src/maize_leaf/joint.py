@@ -47,7 +47,7 @@ def joint_optimize_geometry(points, normals, midrib0, frame0, length0, s_proj0, 
         return midrib0, frame0, length0, s_proj0
 
     # 在初始标架投影，初始化宽度与边缘锚点。
-    _, b_all, n_all = frame0.evaluate(s_proj0)
+    _, b_all, _ = frame0.evaluate(s_proj0)
     res_all = points - midrib0(s_proj0)
     lat_all = np.sum(res_all * b_all, axis=1)
     prof0 = extract_width_profile(s_proj0, lat_all, length0)

@@ -16,8 +16,6 @@
     python scripts/extract_traits.py --skip-sensitivity  # 跳过耗时的边距/基部窗口敏感性复算
 """
 import argparse
-import csv
-import hashlib
 import os
 from pathlib import Path
 import sys
@@ -34,7 +32,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".vendor")]
 import numpy as np
 from scipy.stats import spearmanr
 
-from maize_leaf.io import write_json
+from maize_leaf.io import sha256_file, write_csv, write_json
 from maize_leaf.surface import MaizeLeafModel
 from maize_leaf.traits import (
     LIGHT_DIRECTIONS,
@@ -44,15 +42,6 @@ from maize_leaf.traits import (
     load_stem_spline,
     surface_curvature_fundamental_forms,
 )
-
-
-def _sha256(path):
-    """分块读取文件并计算 SHA-256，记录输入来源。"""
-    h = hashlib.sha256()
-    with Path(path).open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def run_margin_trim_sensitivity(model_root, trims=(0.025, 0.05, 0.10)):
@@ -171,16 +160,9 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=True)
 
-    def _write_csv(path, rows):
-        """按统一列顺序保存表型或敏感性结果表。"""
-        with path.open("w", encoding="utf-8-sig", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-            w.writeheader()
-            w.writerows(rows)
-
-    _write_csv(args.output / "leaf_traits.csv", all_leaves)
-    _write_csv(args.output / "plant_traits.csv", all_plants)
-    _write_csv(args.output / "plant_envelopes.csv", all_envelopes)
+    write_csv(args.output / "leaf_traits.csv", all_leaves)
+    write_csv(args.output / "plant_traits.csv", all_plants)
+    write_csv(args.output / "plant_envelopes.csv", all_envelopes)
 
     # Entropy bin-resolution Spearman stability (pitch B=6/12/24 & normal B=12/24/48)
     entropy_stability = {}
@@ -232,9 +214,9 @@ def main():
             "quality_weight_tau_median_p95": tau,
         },
         "source_sha256": {
-            "src/maize_leaf/traits.py": _sha256(ROOT / "src/maize_leaf/traits.py"),
-            "src/maize_leaf/entropy.py": _sha256(ROOT / "src/maize_leaf/entropy.py"),
-            "scripts/extract_traits.py": _sha256(ROOT / "scripts/extract_traits.py"),
+            "src/maize_leaf/traits.py": sha256_file(ROOT / "src/maize_leaf/traits.py"),
+            "src/maize_leaf/entropy.py": sha256_file(ROOT / "src/maize_leaf/entropy.py"),
+            "scripts/extract_traits.py": sha256_file(ROOT / "scripts/extract_traits.py"),
         },
         "entropy_bin_stability": entropy_stability,
         "curvature_margin_trim_stability": trim_stability,

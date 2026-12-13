@@ -81,6 +81,12 @@ def equal_area_bin_centers(n_bins=24):
     return np.asarray(centers, dtype=float)
 
 
+def _normalized_entropy(mass, total, n_bins):
+    p = mass[mass > 0.0] / total
+    h = -float(np.sum(p * np.log(p))) / np.log(float(n_bins))
+    return float(np.clip(h, 0.0, 1.0))
+
+
 def normal_hemisphere_entropy(normals, areas, n_bins=24):
     """按面元面积累计等立体角法向分布的归一化香农熵。
 
@@ -121,9 +127,7 @@ def normal_hemisphere_entropy(normals, areas, n_bins=24):
         cum += m
 
     mass = np.bincount(bin_id, weights=w, minlength=n_bins)
-    p = mass[mass > 0.0] / total_area
-    h = -float(np.sum(p * np.log(p))) / np.log(float(n_bins))
-    return float(np.clip(h, 0.0, 1.0))
+    return _normalized_entropy(mass, total_area, n_bins)
 
 
 def mesh_normal_entropy(vertices, faces, n_bins=24):
@@ -148,41 +152,56 @@ def surface_pitch_entropy_from_grid(xyz, s_vals, v_vals, n_bins=12):
       - Normalized by ln(n_bins) so H_pit lies strictly in [0, 1]: 0 for a straight constant-pitch
         blade (e.g., tightly upright young leaf), higher for strongly arched/bending blades.
     """
+    values, mean_pitch = _pitch_entropies(xyz, s_vals, v_vals, (n_bins,))
+    return values[0], mean_pitch
+
+
+def _trapezoid_weights(values):
+    weights = np.empty(len(values), dtype=float)
+    weights[0] = 0.5 * (values[1] - values[0])
+    weights[-1] = 0.5 * (values[-1] - values[-2])
+    weights[1:-1] = 0.5 * (values[2:] - values[:-2])
+    return weights
+
+
+def surface_grid_quadrature(xyz, s_vals, v_vals):
+    """Return longitudinal and lateral derivatives and trapezoidal area weights."""
     ds = np.gradient(xyz, s_vals, axis=0, edge_order=2)
     dv = np.gradient(xyz, v_vals, axis=1, edge_order=2)
     jac = np.linalg.norm(np.cross(ds, dv), axis=2)
+    ws = _trapezoid_weights(s_vals)
+    wv = _trapezoid_weights(v_vals)
+    return ds, dv, jac * ws[:, None] * wv[None, :]
 
-    ws = np.empty(len(s_vals), dtype=float)
-    ws[0] = 0.5 * (s_vals[1] - s_vals[0])
-    ws[-1] = 0.5 * (s_vals[-1] - s_vals[-2])
-    ws[1:-1] = 0.5 * (s_vals[2:] - s_vals[:-2])
 
-    wv = np.empty(len(v_vals), dtype=float)
-    wv[0] = 0.5 * (v_vals[1] - v_vals[0])
-    wv[-1] = 0.5 * (v_vals[-1] - v_vals[-2])
-    wv[1:-1] = 0.5 * (v_vals[2:] - v_vals[:-2])
-
-    dA = jac * ws[:, None] * wv[None, :]
+def _pitch_entropies(xyz, s_vals, v_vals, bin_counts):
+    ds, _, dA = surface_grid_quadrature(xyz, s_vals, v_vals)
     total_a = float(np.sum(dA))
     if total_a <= 1e-15:
-        return float("nan"), float("nan")
+        return [float("nan")] * len(bin_counts), float("nan")
 
     ds_norm = np.maximum(np.linalg.norm(ds, axis=2), 1e-12)
     pitch_deg = np.degrees(np.arcsin(np.clip(ds[:, :, 2] / ds_norm, -1.0, 1.0)))
-    edges = np.linspace(-90.0, 90.0, int(n_bins) + 1)
-    mass, _ = np.histogram(pitch_deg.ravel(), bins=edges, weights=dA.ravel())
-    p = mass[mass > 0.0] / total_a
-    h = -float(np.sum(p * np.log(p))) / np.log(float(n_bins))
-    mean_pitch = float(np.sum(pitch_deg * dA) / total_a)
-    return float(np.clip(h, 0.0, 1.0)), mean_pitch
+    values = []
+    for n_bins in bin_counts:
+        edges = np.linspace(-90.0, 90.0, int(n_bins) + 1)
+        mass, _ = np.histogram(pitch_deg.ravel(), bins=edges, weights=dA.ravel())
+        values.append(_normalized_entropy(mass, total_a, n_bins))
+    return values, float(np.sum(pitch_deg * dA) / total_a)
 
 
 def model_pitch_entropy(model, n_bins=12, ns=60, nv=17, v_lim=0.90):
     """在模型活动域采样并计算纵向俯仰角信息熵。
 
     Compute area-weighted longitudinal pitch-angle Shannon entropy directly from a MaizeLeafModel."""
+    values, mean_pitch = model_pitch_entropies(model, (n_bins,), ns, nv, v_lim)
+    return values[0], mean_pitch
+
+
+def model_pitch_entropies(model, bin_counts, ns=60, nv=17, v_lim=0.90):
+    """Sample the model once for all pitch histogram resolutions."""
     s_vals = np.linspace(0.0, model.length, ns)
     v_vals = np.linspace(-float(v_lim), float(v_lim), nv)
     ss, vv = np.meshgrid(s_vals, v_vals, indexing="ij")
     xyz = model.evaluate(np.column_stack([ss.ravel(), vv.ravel()])).reshape(ns, nv, 3)
-    return surface_pitch_entropy_from_grid(xyz, s_vals, v_vals, n_bins=n_bins)
+    return _pitch_entropies(xyz, s_vals, v_vals, bin_counts)

@@ -17,7 +17,6 @@
     python scripts/visualize.py --model outputs/maize_v2/plant_1-1-2/leaves/leaf_01_model.npz
 """
 import argparse
-import csv
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -33,8 +32,8 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".vendor")]
 os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".cache" / "matplotlib"))
 
 import numpy as np
-from maize_leaf.io import discover, load_pair, read_ply
-from maize_leaf.surface import COLORS, REGIONS, MaizeLeafModel, leaf_mesh_grid
+from maize_leaf.io import discover, load_pair, read_csv, read_ply
+from maize_leaf.surface import COLORS, REGIONS, MaizeLeafModel
 from maize_leaf.viz import ensure_plotly_js
 
 
@@ -68,6 +67,10 @@ def _parse_float(val):
         return None
 
 
+def _float_fields(row, *names):
+    return {name: _parse_float(row.get(name)) for name in names}
+
+
 def load_classifications(csv_path):
     """读取阶段 3 逐叶分类结果表 leaf_classifications.csv，按 (plant_id, leaf_id) 建立索引。"""
     if csv_path is None:
@@ -76,40 +79,36 @@ def load_classifications(csv_path):
     if not path.is_file():
         return {}
     out = {}
-    with path.open("r", encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
-            pid = str(row["plant_id"]).strip()
-            lid = int(row["leaf_id"])
-            if (pid, lid) in out:
-                raise ValueError(f"Duplicate classification key: {(pid, lid)}")
-            out[(pid, lid)] = dict(
-                plant_id=pid,
-                leaf_id=lid,
-                norm_base_height=_parse_float(row.get("norm_base_height")),
-                relative_height=_parse_float(row.get("relative_height", row.get("stem_rel_height", row.get("norm_base_height")))),
-                stem_rel_height=_parse_float(row.get("stem_rel_height")),
-                far_end_height_diff=_parse_float(row.get("far_end_height_diff")),
-                far_end_stem_dist=_parse_float(row.get("far_end_stem_dist")),
-                projected_area_element=_parse_float(row.get("projected_area_element")),
-                coverage_observed=_parse_float(row.get("coverage_observed")),
-                coverage_extrapolated=_parse_float(row.get("coverage_extrapolated")),
-                cluster_without_height=row.get("cluster_without_height", "").strip(),
-                changed_by_height=_parse_bool(row.get("changed_by_height")),
-                semantic_reassigned=_parse_bool(row.get("semantic_reassigned")),
-                quality_weight=_parse_float(row.get("quality_weight")),
-                stem_leaf_angle_deg=_parse_float(row.get("stem_leaf_angle_deg")),
-                projection_ratio=_parse_float(row.get("projection_ratio")),
-                rel_projected_area=_parse_float(row.get("rel_projected_area")),
-                pitch_entropy_b12=_parse_float(row.get("pitch_entropy_b12")),
-                mean_pitch_deg=_parse_float(row.get("mean_pitch_deg")),
-                tip_gain=_parse_float(row.get("tip_gain")),
-                droop_ratio=_parse_float(row.get("droop_ratio")),
-                cluster_kmeans=row.get("cluster_kmeans", "").strip(),
-                cluster_kmeans_lopo_oof=row.get("cluster_kmeans_lopo_oof", "").strip(),
-                lopo_switched=_parse_bool(row.get("lopo_switched")),
-                distance_ratio_r=_parse_float(row.get("distance_ratio_r")),
-                ambiguous_r080=_parse_bool(row.get("ambiguous_r080")),
-            )
+    for row in read_csv(path):
+        pid = str(row["plant_id"]).strip()
+        lid = int(row["leaf_id"])
+        if (pid, lid) in out:
+            raise ValueError(f"Duplicate classification key: {(pid, lid)}")
+        out[(pid, lid)] = dict(
+            plant_id=pid,
+            leaf_id=lid,
+            norm_base_height=_parse_float(row.get("norm_base_height")),
+            relative_height=_parse_float(row.get("relative_height", row.get("stem_rel_height", row.get("norm_base_height")))),
+            **_float_fields(
+                row,
+                "stem_rel_height", "far_end_height_diff", "far_end_stem_dist",
+                "projected_area_element", "coverage_observed", "coverage_extrapolated",
+            ),
+            cluster_without_height=row.get("cluster_without_height", "").strip(),
+            changed_by_height=_parse_bool(row.get("changed_by_height")),
+            semantic_reassigned=_parse_bool(row.get("semantic_reassigned")),
+            **_float_fields(
+                row,
+                "quality_weight", "stem_leaf_angle_deg", "projection_ratio",
+                "rel_projected_area", "pitch_entropy_b12", "mean_pitch_deg",
+                "tip_gain", "droop_ratio",
+            ),
+            cluster_kmeans=row.get("cluster_kmeans", "").strip(),
+            cluster_kmeans_lopo_oof=row.get("cluster_kmeans_lopo_oof", "").strip(),
+            lopo_switched=_parse_bool(row.get("lopo_switched")),
+            distance_ratio_r=_parse_float(row.get("distance_ratio_r")),
+            ambiguous_r080=_parse_bool(row.get("ambiguous_r080")),
+        )
     return out
 
 
@@ -122,42 +121,36 @@ def load_ideotype_indices(index_dir):
     leaf_csv = root / "leaf_ideotype_index.csv"
     plant_out, leaf_out = {}, {}
     if plant_csv.is_file():
-        with plant_csv.open("r", encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
-                pid = str(row["plant_id"]).strip()
-                if pid in plant_out:
-                    raise ValueError(f"Duplicate plant index key: {pid}")
-                plant_out[pid] = dict(
-                    plant_id=pid,
-                    rank=int(_parse_float(row.get("rank")) or 0),
-                    composite_index_i=_parse_float(row.get("composite_index_i")),
-                    arch_index_ia=_parse_float(row.get("arch_index_ia")),
-                    leaf_index_il=_parse_float(row.get("leaf_index_il")),
-                    s_envelope=_parse_float(row.get("s_envelope")),
-                    s_light=_parse_float(row.get("s_light")),
-                    s_composition=_parse_float(row.get("s_composition")),
-                    mean_s_angle=_parse_float(row.get("mean_s_angle")),
-                    mean_s_proj=_parse_float(row.get("mean_s_proj")),
-                    mean_s_entropy=_parse_float(row.get("mean_s_entropy")),
-                    mean_s_far_dz=_parse_float(row.get("mean_s_far_dz")),
-                )
+        for row in read_csv(plant_csv):
+            pid = str(row["plant_id"]).strip()
+            if pid in plant_out:
+                raise ValueError(f"Duplicate plant index key: {pid}")
+            plant_out[pid] = dict(
+                plant_id=pid,
+                rank=int(_parse_float(row.get("rank")) or 0),
+                **_float_fields(
+                    row,
+                    "composite_index_i", "arch_index_ia", "leaf_index_il",
+                    "s_envelope", "s_light", "s_composition",
+                    "mean_s_angle", "mean_s_proj",
+                    "mean_s_entropy", "mean_s_far_dz",
+                ),
+            )
     if leaf_csv.is_file():
-        with leaf_csv.open("r", encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
-                pid = str(row["plant_id"]).strip()
-                lid = int(row["leaf_id"])
-                if (pid, lid) in leaf_out:
-                    raise ValueError(f"Duplicate leaf index key: {(pid, lid)}")
-                leaf_out[(pid, lid)] = dict(
-                    plant_id=pid,
-                    leaf_id=lid,
-                    leaf_index_il=_parse_float(row.get("leaf_index_il")),
-                    s_angle=_parse_float(row.get("s_angle")),
-                    s_proj=_parse_float(row.get("s_proj")),
-                    s_entropy=_parse_float(row.get("s_entropy")),
-                    s_far_dz=_parse_float(row.get("s_far_dz")),
-                    far_dz_norm=_parse_float(row.get("far_dz_norm")),
-                )
+        for row in read_csv(leaf_csv):
+            pid = str(row["plant_id"]).strip()
+            lid = int(row["leaf_id"])
+            if (pid, lid) in leaf_out:
+                raise ValueError(f"Duplicate leaf index key: {(pid, lid)}")
+            leaf_out[(pid, lid)] = dict(
+                plant_id=pid,
+                leaf_id=lid,
+                **_float_fields(
+                    row,
+                    "leaf_index_il", "s_angle", "s_proj",
+                    "s_entropy", "s_far_dz", "far_dz_norm",
+                ),
+            )
     return plant_out, leaf_out
 
 
@@ -795,12 +788,6 @@ def main():
     p.add_argument("--no-surface", action="store_true")
     args = p.parse_args()
 
-    classifications = load_classifications(args.classification_csv)
-    metadata = load_classification_metadata(args.classification_csv)
-    plant_indices, leaf_indices = load_ideotype_indices(args.index_dir)
-    if args.color_by != "region" and not classifications:
-        args.color_by = "region"
-
     if args.list:
         catalog = scan_catalog(args.root)
         for plant, lids in catalog.items():
@@ -814,6 +801,12 @@ def main():
             default_color_by=args.color_by, index_dir=args.index_dir,
         )
         return
+
+    classifications = load_classifications(args.classification_csv)
+    metadata = load_classification_metadata(args.classification_csv)
+    plant_indices, leaf_indices = load_ideotype_indices(args.index_dir)
+    if args.color_by != "region" and not classifications:
+        args.color_by = "region"
 
     if args.model:
         scene = load_from_model(args.model, args.nu, args.nv)

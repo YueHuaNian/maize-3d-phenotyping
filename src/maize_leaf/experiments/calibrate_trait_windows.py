@@ -9,7 +9,7 @@ Calibrates two window percentages using independent non-circular criteria:
      for interior surface curvature |H| and Willmore bending functional W.
 
 Two complementary benchmarks (fixed seed 2026):
-  - Benchmark 1 (Analytical Ground-Truth Bias & Noisy RMSE): 18 diverse analytical
+  - Benchmark 1 (Analytical Ground-Truth Bias & Noisy RMSE): 16 diverse analytical
     Dornbusch + curved/drooping + rolled + transversely arched maize leaves with known
     exact theta_true(s=0), H_abs_true, and W_true, reconstructed via full fit_leaf from
     noisy 70%-subsampled scans.
@@ -67,7 +67,7 @@ def make_analytical_leaf(base_deg, droop_rad, roll_deg, arch_amp, seed):
     def eval_grid(s_vals, v_vals):
         # Integrate centerline from exact pitch alpha(s) = alpha0 + droop_rad * (s/L)^1.35
         """在解析叶片参数网格上计算三维坐标。"""
-        ns, nv = len(s_vals), len(v_vals)
+        ns = len(s_vals)
         fine_s = np.linspace(0.0, L, 1001)
         alpha_f = alpha0 + droop_rad * (fine_s / L) ** 1.35
         tx_f = np.sin(alpha_f)
@@ -82,7 +82,6 @@ def make_analytical_leaf(base_deg, droop_rad, roll_deg, arch_amp, seed):
         tz = np.cos(alpha_s)
 
         # Unrolled frame: T=(tx,0,tz), B0=(0,1,0), N0=(-tz,0,tx); roll by roll_deg around T
-        T = np.column_stack([tx, np.zeros(ns), tz])
         B0 = np.tile([0.0, 1.0, 0.0], (ns, 1))
         N0 = np.column_stack([-tz, np.zeros(ns), tx])
         B = np.cos(roll) * B0 + np.sin(roll) * N0
@@ -97,14 +96,8 @@ def make_analytical_leaf(base_deg, droop_rad, roll_deg, arch_amp, seed):
         nrm = np.broadcast_to(N[:, None, :], xyz.shape).copy()
         return xyz, nrm
 
-    # Exact analytical ground truth (evaluated on fine noiseless interior grid, 5% trim reference)
+    # Reference curvature on the noiseless grid with 2.5% trim at each edge.
     s_gt = np.linspace(0.02 * L, 0.96 * L, 101)
-    v_gt = np.linspace(-0.90, 0.90, 31)
-    xyz_gt, _ = eval_grid(s_gt, v_gt)
-    gt_curv = _fundamental_forms_from_grid(xyz_gt, s_gt, v_gt)
-
-    # Also compute exact ground-truth curvature at each margin_trim_frac (so bias vs own domain is checked)
-    # Primary truth: true full-blade interior curvature at 2.5% trim (nearly whole blade minus singular edges)
     v_full = np.linspace(-0.95, 0.95, 41)
     xyz_full, _ = eval_grid(s_gt, v_full)
     gt_curv_full = _fundamental_forms_from_grid(xyz_full, s_gt, v_full)
@@ -167,7 +160,7 @@ def _eval_synth_one(args):
 def run_benchmark1_synthetic(workers=8):
     """对多种解析叶片执行含噪重建和窗口误差标定。
 
-    18 diverse analytical curved/rolled/arched maize leaves."""
+    16 diverse analytical curved/rolled/arched maize leaves."""
     specs = []
     idx = 0
     for base_deg in (20.0, 45.0, 70.0, 110.0):
@@ -206,7 +199,7 @@ def run_benchmark1_synthetic(workers=8):
 
 def _eval_real_plant(args):
     """计算单株冻结参考与遮挡模型间的表型窗口漂移。"""
-    plant_name, stem_json, cases_dir = args
+    _, stem_json, cases_dir = args
     sc, sb, sz, _ = load_stem_spline(stem_json)
     ang_pairs = {sp: [] for sp in BASAL_SPANS}
     h_pairs = {tr: [] for tr in MARGIN_TRIMS}

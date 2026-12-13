@@ -6,7 +6,7 @@ References:
 - Duchon (1977): Splines minimizing rotation-invariant semi-norms (Thin-Plate Splines).
 - Wahba (1985): GML smoothing parameter selection; QR-spectral implementation.
 """
-from dataclasses import dataclass, asdict, replace
+from dataclasses import dataclass, replace
 import numpy as np
 from scipy.interpolate import BSpline, PchipInterpolator
 from scipy.optimize import minimize_scalar
@@ -91,7 +91,6 @@ class ThinPlateSplineGCV:
 
         # 使用广义最大似然 GML / REML 准则，参见 Wahba 1985：
         # 由数据选择平滑强度；GML 和 GCV 均不能保证避免过拟合。
-        m_eff = len(eigvals)
 
         def gml(log_lam):
             """计算谱分解后的广义最大似然平滑目标。"""
@@ -514,7 +513,8 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
         _, _, axes = np.linalg.svd(p - center, full_matrices=False)
         axial = (p - center) @ axes[0]
         ends = center + np.array([axial.min(), axial.max()])[:, None] * axes[0]
-        if cKDTree(stem).query(ends)[0][0] > cKDTree(stem).query(ends)[0][1]:
+        end_distances = cKDTree(stem).query(ends)[0]
+        if end_distances[0] > end_distances[1]:
             ends = ends[::-1]
         length_0 = float(np.linalg.norm(ends[1] - ends[0]))
         controls = ends[0] + np.linspace(0.0, 1.0, 4)[:, None] * (ends[1] - ends[0])

@@ -18,8 +18,6 @@
     python scripts/classify_leaf_pose.py --height-weight 1.0 --far-height-diff-weight 1.0
 """
 import argparse
-import csv
-import hashlib
 import os
 from pathlib import Path
 import sys
@@ -41,7 +39,7 @@ from maize_leaf.classification import (
     DEFAULT_POSE_POLICY, PRIMARY_FEATURES, adjusted_rand_index, lopo_validate,
     contextual_predict, KMeansModel,
 )
-from maize_leaf.io import write_json
+from maize_leaf.io import read_csv, sha256_file, write_csv, write_json
 from maize_leaf.viz import ensure_plotly_js
 
 COLORS = ["#1f77b4", "#1b9e77", "#d95f02"]
@@ -51,8 +49,7 @@ FAR_HEIGHT_DIFF_DEFINITION = "clip((z_far - z_base) / max(observed_length, 1e-6)
 
 def load_traits(path):
     """读取并校验阶段 2 表型 CSV：检查重复键、数值有限性及相对茎高 [0, 1] 边界。"""
-    with Path(path).open(encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.DictReader(f))
+    rows = read_csv(path)
     if not rows:
         raise ValueError("Trait table is empty")
     seen = set()
@@ -85,14 +82,6 @@ def height_distribution(labels, heights):
             **{CLASS_NAMES[c]: float(np.mean(labels[mask] == c)) if mask.any() else None for c in range(3)},
         }
     return result
-
-
-def write_csv(path, rows):
-    """按记录字段写入带 UTF-8 标记的 CSV 表。"""
-    with Path(path).open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
 
 
 def make_diagnostics(output, primary, ablations, sensitivity, rows):
@@ -225,8 +214,8 @@ def run(traits_csv, output, seed=42, height_weight=DEFAULT_HEIGHT_WEIGHT,
     report = {
         "schema_version": "five_factor_dimless_v4",
         "traits_csv": os.path.relpath(traits_csv, ROOT).replace("\\", "/"),
-        "traits_sha256": hashlib.sha256(Path(traits_csv).read_bytes()).hexdigest(),
-        "source_sha256": {s: hashlib.sha256((ROOT / s).read_bytes()).hexdigest() for s in sources},
+        "traits_sha256": sha256_file(traits_csv),
+        "source_sha256": {s: sha256_file(ROOT / s) for s in sources},
         "versions": {"python": sys.version.split()[0], "numpy": np.__version__, "scipy": scipy.__version__},
         "seed": seed, "n_plants": len(plant_rows), "n_leaves": len(rows),
         "primary_model": {

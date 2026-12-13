@@ -2,9 +2,36 @@
 
 Point cloud (with normals) and 3D mesh I/O."""
 from dataclasses import dataclass
+import csv
+import hashlib
 import json
 from pathlib import Path
 import numpy as np
+
+
+def sha256_file(path):
+    """分块读取文件并计算 SHA-256，记录输入来源。"""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_csv(path):
+    """Read a UTF-8 table with or without a byte order mark."""
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def write_csv(path, rows, fieldnames=None, *, encoding="utf-8-sig", extrasaction="raise"):
+    """Write a table in the given column order, defaulting to the first row."""
+    if fieldnames is None:
+        fieldnames = list(rows[0])
+    with Path(path).open("w", encoding=encoding, newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fieldnames, extrasaction=extrasaction)
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 @dataclass

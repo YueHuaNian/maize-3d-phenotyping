@@ -277,32 +277,27 @@ def score_plant_light(plant_row, arch_targets=None):
     ):
         non_overlap = float(np.clip(_safe_float(t46_no_raw), 0.0, 1.0))
         slant_retention = float(np.clip(_safe_float(t46_sl_raw), 0.0, 1.0))
-        s_light = float(w_no * non_overlap + w_sl * slant_retention)
-        return {
-            "s_light": s_light,
-            "light_non_overlap": non_overlap,
-            "light_slant_retention": slant_retention,
-            "light_source": "turtle_sky_46_soc",
-        }
-
-    sum_proj = _safe_float(plant_row.get("sum_projected_area_element"))
-    union_area = _safe_float(plant_row.get("canopy_union_area"))
-    nadir = _safe_float(plant_row.get("visible_area_nadir"), union_area)
-    slant_vals = [
-        _safe_float(plant_row.get("visible_area_zen30_az0")),
-        _safe_float(plant_row.get("visible_area_zen30_az90")),
-        _safe_float(plant_row.get("visible_area_zen60_az0")),
-        _safe_float(plant_row.get("visible_area_zen60_az90")),
-    ]
-    non_overlap = float(np.clip(union_area / max(sum_proj, 1e-12), 0.0, 1.0)) if sum_proj > 1e-12 else 0.0
-    slant_mean = float(np.mean(slant_vals))
-    slant_retention = float(np.clip(slant_mean / max(nadir, 1e-12), 0.0, 1.0)) if nadir > 1e-12 else 0.0
+        source = "turtle_sky_46_soc"
+    else:
+        source = "zbuffer_5dir"
+        sum_proj = _safe_float(plant_row.get("sum_projected_area_element"))
+        union_area = _safe_float(plant_row.get("canopy_union_area"))
+        nadir = _safe_float(plant_row.get("visible_area_nadir"), union_area)
+        slant_vals = [
+            _safe_float(plant_row.get("visible_area_zen30_az0")),
+            _safe_float(plant_row.get("visible_area_zen30_az90")),
+            _safe_float(plant_row.get("visible_area_zen60_az0")),
+            _safe_float(plant_row.get("visible_area_zen60_az90")),
+        ]
+        non_overlap = float(np.clip(union_area / max(sum_proj, 1e-12), 0.0, 1.0)) if sum_proj > 1e-12 else 0.0
+        slant_mean = float(np.mean(slant_vals))
+        slant_retention = float(np.clip(slant_mean / max(nadir, 1e-12), 0.0, 1.0)) if nadir > 1e-12 else 0.0
     s_light = float(w_no * non_overlap + w_sl * slant_retention)
     return {
         "s_light": s_light,
         "light_non_overlap": non_overlap,
         "light_slant_retention": slant_retention,
-        "light_source": "zbuffer_5dir",
+        "light_source": source,
     }
 
 
@@ -343,6 +338,10 @@ def _weighted_mean(values, weights):
     w = np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
     s = float(np.sum(w))
     return float(np.sum(v * w) / s) if s > 1e-12 else float(np.mean(v))
+
+
+def _composite_index(ia, il, alpha):
+    return alpha * ia + (1.0 - alpha) * il
 
 
 def compute_plant_ideotype_scores(
@@ -390,7 +389,7 @@ def compute_plant_ideotype_scores(
         il_area = _weighted_mean(il_vals, area_w)
         il_quality = _weighted_mean(il_vals, qual_w)
         il_active = {"equal": il_equal, "area": il_area, "quality": il_quality}[aggregation]
-        comp_i = alpha * ia + (1.0 - alpha) * il_active
+        comp_i = _composite_index(ia, il_active, alpha)
 
         results.append({
             "plant_id": pid,
@@ -426,32 +425,32 @@ def compute_plant_ideotype_scores(
     return results
 
 
-def safe_spearman(a, b):
-    """安全计算 Spearman 秩相关，常数序列返回 1.0（相同）或 0.0。"""
+def _safe_rank_correlation(a, b, statistic):
     x = np.asarray(a, dtype=float)
     y = np.asarray(b, dtype=float)
     if len(x) < 2:
         return 1.0
-    if np.allclose(x, x[0]) and np.allclose(y, y[0]):
-        return 1.0
-    if np.allclose(x, x[0]) or np.allclose(y, y[0]):
-        return 0.0
-    val = float(spearmanr(x, y).statistic)
+    constant_x = np.allclose(x, x[0])
+    constant_y = np.allclose(y, y[0])
+    if constant_x or constant_y:
+        return float(constant_x and constant_y)
+    val = float(statistic(x, y).statistic)
     return val if math.isfinite(val) else 0.0
+
+
+def safe_spearman(a, b):
+    """安全计算 Spearman 秩相关，常数序列返回 1.0（相同）或 0.0。"""
+    return _safe_rank_correlation(a, b, spearmanr)
 
 
 def safe_kendall(a, b):
     """安全计算 Kendall tau-b，常数序列做退化保护。"""
-    x = np.asarray(a, dtype=float)
-    y = np.asarray(b, dtype=float)
-    if len(x) < 2:
-        return 1.0
-    if np.allclose(x, x[0]) and np.allclose(y, y[0]):
-        return 1.0
-    if np.allclose(x, x[0]) or np.allclose(y, y[0]):
-        return 0.0
-    val = float(kendalltau(x, y).statistic)
-    return val if math.isfinite(val) else 0.0
+    return _safe_rank_correlation(a, b, kendalltau)
+
+
+def _index_arrays(plants):
+    fields = ("composite_index_i", "arch_index_ia", "leaf_index_il")
+    return tuple(np.array([p[field] for p in plants], dtype=float) for field in fields)
 
 
 def _topk_overlap(scores_a, scores_b, plant_ids, k=3, largest=True):
@@ -603,9 +602,7 @@ def run_perturbation_validation(
         plant_rows, envelope_rows, base_leaves, arch_targets=arch_targets, arch_weights=arch_weights, alpha=alpha
     )
     pids = [p["plant_id"] for p in base_plants]
-    base_i = np.array([p["composite_index_i"] for p in base_plants], dtype=float)
-    base_ia = np.array([p["arch_index_ia"] for p in base_plants], dtype=float)
-    base_il = np.array([p["leaf_index_il"] for p in base_plants], dtype=float)
+    base_i, base_ia, base_il = _index_arrays(base_plants)
 
     rng = np.random.default_rng(int(seed))
     rhos_i, taus_i, rhos_ia, rhos_il = [], [], [], []
@@ -649,9 +646,7 @@ def run_perturbation_validation(
         scored_p = compute_plant_ideotype_scores(
             pert_plants_in, pert_envs, scored_l, arch_targets=arch_targets, arch_weights=arch_weights, alpha=alpha
         )
-        cur_i = np.array([p["composite_index_i"] for p in scored_p], dtype=float)
-        cur_ia = np.array([p["arch_index_ia"] for p in scored_p], dtype=float)
-        cur_il = np.array([p["leaf_index_il"] for p in scored_p], dtype=float)
+        cur_i, cur_ia, cur_il = _index_arrays(scored_p)
 
         rhos_i.append(safe_spearman(base_i, cur_i))
         taus_i.append(safe_kendall(base_i, cur_i))
@@ -661,21 +656,23 @@ def run_perturbation_validation(
         top3_overlaps.append(_topk_overlap(base_i, cur_i, pids, k=3, largest=True))
 
     # 聚合与质量复查稳健性对照：面积加权、质量加权、剔除 >5% 支撑待查叶
-    structural_comparisons = {}
-    for agg in ("area", "quality"):
-        alt_p = compute_plant_ideotype_scores(
-            plant_rows, envelope_rows, base_leaves, arch_targets=arch_targets, arch_weights=arch_weights,
-            alpha=alpha, aggregation=agg
-        )
-        alt_i = np.array([p["composite_index_i"] for p in alt_p], dtype=float)
-        alt_il = np.array([p["leaf_index_il"] for p in alt_p], dtype=float)
-        structural_comparisons[f"aggregation_{agg}"] = {
+    def compare_structure(plants):
+        alt_i, _, alt_il = _index_arrays(plants)
+        return {
             "spearman_i": safe_spearman(base_i, alt_i),
             "kendall_i": safe_kendall(base_i, alt_i),
             "spearman_il": safe_spearman(base_il, alt_il),
             "max_abs_diff_i": float(np.max(np.abs(alt_i - base_i))),
             "top3_overlap": _topk_overlap(base_i, alt_i, pids, k=3, largest=True),
         }
+
+    structural_comparisons = {}
+    for agg in ("area", "quality"):
+        alt_p = compute_plant_ideotype_scores(
+            plant_rows, envelope_rows, base_leaves, arch_targets=arch_targets, arch_weights=arch_weights,
+            alpha=alpha, aggregation=agg
+        )
+        structural_comparisons[f"aggregation_{agg}"] = compare_structure(alt_p)
 
     # 剔除 support_review_required=True 的待查叶（若某株全被剔除则保留原叶以避免空株）
     by_plant = defaultdict(list)
@@ -693,16 +690,10 @@ def run_perturbation_validation(
     filt_p = compute_plant_ideotype_scores(
         plant_rows, envelope_rows, filtered_leaves, arch_targets=arch_targets, arch_weights=arch_weights, alpha=alpha
     )
-    filt_i = np.array([p["composite_index_i"] for p in filt_p], dtype=float)
-    filt_il = np.array([p["leaf_index_il"] for p in filt_p], dtype=float)
     structural_comparisons["exclude_support_review_leaves"] = {
         "excluded_leaves": int(excluded_count),
         "retained_leaves": len(filtered_leaves),
-        "spearman_i": safe_spearman(base_i, filt_i),
-        "kendall_i": safe_kendall(base_i, filt_i),
-        "spearman_il": safe_spearman(base_il, filt_il),
-        "max_abs_diff_i": float(np.max(np.abs(filt_i - base_i))),
-        "top3_overlap": _topk_overlap(base_i, filt_i, pids, k=3, largest=True),
+        **compare_structure(filt_p),
     }
 
     return {
@@ -749,9 +740,7 @@ def run_bootstrap_validation(
     )
     n_plants = len(base_plants)
     pids = [p["plant_id"] for p in base_plants]
-    base_i = np.array([p["composite_index_i"] for p in base_plants], dtype=float)
-    base_ia = np.array([p["arch_index_ia"] for p in base_plants], dtype=float)
-    base_il = np.array([p["leaf_index_il"] for p in base_plants], dtype=float)
+    base_i, base_ia, base_il = _index_arrays(base_plants)
 
     rng = np.random.default_rng(int(seed))
 
@@ -797,8 +786,7 @@ def run_bootstrap_validation(
         bp = compute_plant_ideotype_scores(
             plant_rows, envelope_rows, resampled_leaves, arch_targets=arch_targets, arch_weights=arch_weights, alpha=alpha
         )
-        cur_i = np.array([p["composite_index_i"] for p in bp], dtype=float)
-        cur_il = np.array([p["leaf_index_il"] for p in bp], dtype=float)
+        cur_i, _, cur_il = _index_arrays(bp)
         within_rhos_i.append(safe_spearman(base_i, cur_i))
         within_taus_i.append(safe_kendall(base_i, cur_i))
         within_rhos_il.append(safe_spearman(base_il, cur_il))
@@ -872,64 +860,54 @@ def run_sensitivity_validation(
         plant_rows, envelope_rows, base_leaves, arch_targets=arch_targets, arch_weights=arch_weights, alpha=alpha
     )
     pids = [p["plant_id"] for p in base_plants]
-    base_i = np.array([p["composite_index_i"] for p in base_plants], dtype=float)
-    base_ia = np.array([p["arch_index_ia"] for p in base_plants], dtype=float)
-    base_il = np.array([p["leaf_index_il"] for p in base_plants], dtype=float)
+    base_i, base_ia, base_il = _index_arrays(base_plants)
+
+    def rescore(*, arch=arch_weights, leaf=leaf_weights, targets=arch_targets, mix=alpha):
+        leaves = base_leaves
+        if leaf is not leaf_weights:
+            leaves = compute_leaf_ideotype_scores(leaf_rows, leaf_targets=leaf_targets, leaf_weights=leaf)
+        plants = compute_plant_ideotype_scores(
+            plant_rows, envelope_rows, leaves, arch_targets=targets, arch_weights=arch, alpha=mix
+        )
+        return _index_arrays(plants)
+
+    def compare_ranks(cur_i):
+        return {
+            "spearman_vs_primary": safe_spearman(base_i, cur_i),
+            "kendall_vs_primary": safe_kendall(base_i, cur_i),
+            "top3_overlap": _topk_overlap(base_i, cur_i, pids, k=3, largest=True),
+        }
 
     # 1. 主权重 alpha 扫描
     alpha_sweep = []
     for a in (0.0, 0.25, 0.35, 0.50, 0.65, 0.75, 1.0):
-        cur_p = compute_plant_ideotype_scores(
-            plant_rows, envelope_rows, base_leaves, arch_targets=arch_targets, arch_weights=arch_weights, alpha=a
-        )
-        cur_i = np.array([p["composite_index_i"] for p in cur_p], dtype=float)
+        cur_i = _composite_index(base_ia, base_il, a)
         alpha_sweep.append({
             "alpha": float(a),
-            "spearman_vs_primary": safe_spearman(base_i, cur_i),
-            "kendall_vs_primary": safe_kendall(base_i, cur_i),
-            "top3_overlap": _topk_overlap(base_i, cur_i, pids, k=3, largest=True),
+            **compare_ranks(cur_i),
             "bottom3_overlap": _topk_overlap(base_i, cur_i, pids, k=3, largest=False),
             "mean_i": float(np.mean(cur_i)),
             "std_i": float(np.std(cur_i)),
         })
 
     # 2. 预设子项偏重组合
-    weight_presets = {
-        "arch_env_heavy": ({"s_envelope": 0.6, "s_light": 0.2, "s_composition": 0.2}, DEFAULT_LEAF_WEIGHTS),
-        "arch_light_heavy": ({"s_envelope": 0.2, "s_light": 0.6, "s_composition": 0.2}, DEFAULT_LEAF_WEIGHTS),
-        "arch_comp_heavy": ({"s_envelope": 0.2, "s_light": 0.2, "s_composition": 0.6}, DEFAULT_LEAF_WEIGHTS),
-        "leaf_angle_heavy": (DEFAULT_ARCH_WEIGHTS, {"s_angle": 0.55, "s_proj": 0.15, "s_entropy": 0.15, "s_far_dz": 0.15}),
-        "leaf_proj_heavy": (DEFAULT_ARCH_WEIGHTS, {"s_angle": 0.15, "s_proj": 0.55, "s_entropy": 0.15, "s_far_dz": 0.15}),
-        "leaf_entropy_heavy": (DEFAULT_ARCH_WEIGHTS, {"s_angle": 0.15, "s_proj": 0.15, "s_entropy": 0.55, "s_far_dz": 0.15}),
-        "leaf_far_dz_heavy": (DEFAULT_ARCH_WEIGHTS, {"s_angle": 0.15, "s_proj": 0.15, "s_entropy": 0.15, "s_far_dz": 0.55}),
-    }
     preset_results = {}
-    for name, (aw, lw) in weight_presets.items():
-        sl = compute_leaf_ideotype_scores(leaf_rows, leaf_targets=leaf_targets, leaf_weights=lw)
-        sp = compute_plant_ideotype_scores(
-            plant_rows, envelope_rows, sl, arch_targets=arch_targets, arch_weights=aw, alpha=alpha
-        )
-        cur_i = np.array([p["composite_index_i"] for p in sp], dtype=float)
-        preset_results[name] = {
-            "spearman_vs_primary": safe_spearman(base_i, cur_i),
-            "kendall_vs_primary": safe_kendall(base_i, cur_i),
-            "top3_overlap": _topk_overlap(base_i, cur_i, pids, k=3, largest=True),
-        }
+    for key, name in (("s_envelope", "env"), ("s_light", "light"), ("s_composition", "comp")):
+        weights = {k: 0.6 if k == key else 0.2 for k in DEFAULT_ARCH_WEIGHTS}
+        cur_i, _, _ = rescore(arch=weights, leaf=DEFAULT_LEAF_WEIGHTS)
+        preset_results[f"arch_{name}_heavy"] = compare_ranks(cur_i)
+    for key in DEFAULT_LEAF_WEIGHTS:
+        weights = {k: 0.55 if k == key else 0.15 for k in DEFAULT_LEAF_WEIGHTS}
+        cur_i, _, _ = rescore(arch=DEFAULT_ARCH_WEIGHTS, leaf=weights)
+        preset_results[f"leaf_{key[2:]}_heavy"] = compare_ranks(cur_i)
 
     # 3. 100 组随机 Dirichlet 权重抽样（围绕等权浓度 c=6）
     rng = np.random.default_rng(int(seed))
     dir_rhos, dir_taus = [], []
     for _ in range(int(n_dirichlet)):
-        aw_vec = rng.dirichlet([6.0, 6.0, 6.0])
-        lw_vec = rng.dirichlet([6.0, 6.0, 6.0, 6.0])
-        aw = dict(zip(("s_envelope", "s_light", "s_composition"), aw_vec))
-        lw = dict(zip(("s_angle", "s_proj", "s_entropy", "s_far_dz"), lw_vec))
-        a_cur = float(rng.uniform(0.35, 0.65))
-        sl = compute_leaf_ideotype_scores(leaf_rows, leaf_targets=leaf_targets, leaf_weights=lw)
-        sp = compute_plant_ideotype_scores(
-            plant_rows, envelope_rows, sl, arch_targets=arch_targets, arch_weights=aw, alpha=a_cur
-        )
-        cur_i = np.array([p["composite_index_i"] for p in sp], dtype=float)
+        aw = dict(zip(DEFAULT_ARCH_WEIGHTS, rng.dirichlet([6.0] * len(DEFAULT_ARCH_WEIGHTS))))
+        lw = dict(zip(DEFAULT_LEAF_WEIGHTS, rng.dirichlet([6.0] * len(DEFAULT_LEAF_WEIGHTS))))
+        cur_i, _, _ = rescore(arch=aw, leaf=lw, mix=float(rng.uniform(0.35, 0.65)))
         dir_rhos.append(safe_spearman(base_i, cur_i))
         dir_taus.append(safe_kendall(base_i, cur_i))
 
@@ -943,11 +921,7 @@ def run_sensitivity_validation(
     comp_target_results = {}
     for name, f_star in comp_targets.items():
         at = {**DEFAULT_ARCH_TARGETS, **(arch_targets or {}), "target_class_fractions": f_star}
-        sp = compute_plant_ideotype_scores(
-            plant_rows, envelope_rows, base_leaves, arch_targets=at, arch_weights=arch_weights, alpha=alpha
-        )
-        cur_i = np.array([p["composite_index_i"] for p in sp], dtype=float)
-        cur_ia = np.array([p["arch_index_ia"] for p in sp], dtype=float)
+        cur_i, cur_ia, _ = rescore(targets=at)
         comp_target_results[name] = {
             "target_class_fractions": f_star,
             "spearman_i_vs_primary": safe_spearman(base_i, cur_i),
@@ -957,25 +931,17 @@ def run_sensitivity_validation(
 
     # 5. 分项留一消融（7 个分项逐一置零）
     component_ablation = {}
-    for key in ("s_envelope", "s_light", "s_composition"):
-        aw = {k: (0.0 if k == key else 0.5) for k in ("s_envelope", "s_light", "s_composition")}
-        sp = compute_plant_ideotype_scores(
-            plant_rows, envelope_rows, base_leaves, arch_targets=arch_targets, arch_weights=aw, alpha=alpha
-        )
-        cur_i = np.array([p["composite_index_i"] for p in sp], dtype=float)
+    for key in DEFAULT_ARCH_WEIGHTS:
+        aw = {k: 0.0 if k == key else 0.5 for k in DEFAULT_ARCH_WEIGHTS}
+        cur_i, _, _ = rescore(arch=aw)
         component_ablation[f"drop_{key}"] = {
             "spearman_i_vs_primary": safe_spearman(base_i, cur_i),
             "kendall_i_vs_primary": safe_kendall(base_i, cur_i),
             "max_abs_diff_i": float(np.max(np.abs(cur_i - base_i))),
         }
-    for key in ("s_angle", "s_proj", "s_entropy", "s_far_dz"):
-        lw = {k: (0.0 if k == key else 1.0 / 3.0) for k in ("s_angle", "s_proj", "s_entropy", "s_far_dz")}
-        sl = compute_leaf_ideotype_scores(leaf_rows, leaf_targets=leaf_targets, leaf_weights=lw)
-        sp = compute_plant_ideotype_scores(
-            plant_rows, envelope_rows, sl, arch_targets=arch_targets, arch_weights=arch_weights, alpha=alpha
-        )
-        cur_i = np.array([p["composite_index_i"] for p in sp], dtype=float)
-        cur_il = np.array([p["leaf_index_il"] for p in sp], dtype=float)
+    for key in DEFAULT_LEAF_WEIGHTS:
+        lw = {k: 0.0 if k == key else 1.0 / 3.0 for k in DEFAULT_LEAF_WEIGHTS}
+        cur_i, _, cur_il = rescore(leaf=lw)
         component_ablation[f"drop_{key}"] = {
             "spearman_i_vs_primary": safe_spearman(base_i, cur_i),
             "spearman_il_vs_primary": safe_spearman(base_il, cur_il),

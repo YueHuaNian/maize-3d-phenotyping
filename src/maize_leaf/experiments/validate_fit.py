@@ -3,7 +3,6 @@
 Compare saved surfaces against the same raw scans (fit audit, not holdout accuracy)."""
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -16,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 import numpy as np
 from scipy.spatial import cKDTree
 from maize_leaf.geometry import clean_leaf_points
-from maize_leaf.io import discover, load_pair, write_json
+from maize_leaf.io import discover, load_pair, sha256_file, write_json
 from maize_leaf.surface import MaizeLeafModel
 from maize_leaf.quality import audit_model
 
@@ -53,7 +52,7 @@ def main(argv=None):
             continue
         plant = load_pair(name, txt, csv)
         inputs.append({"plant": name, "files": [
-            {"name": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in (txt, csv)
+            {"name": p.name, "sha256": sha256_file(p)} for p in (txt, csv)
         ]})
         for lid in sorted(int(x) for x in set(plant.labels) if x > 0):
             if args.leaf is not None and lid != args.leaf:
@@ -73,8 +72,8 @@ def main(argv=None):
             spacing = float(np.median(cKDTree(cleaned).query(cleaned, k=2)[0][:, 1]))
             records.append({"plant": name, "leaf": lid, "raw_points": len(points),
                             "retained_points": len(cleaned), "spacing": spacing,
-                            "baseline_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
-                            "candidate_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
+                            "baseline_sha256": sha256_file(baseline),
+                            "candidate_sha256": sha256_file(candidate),
                             "before": {"raw": distance_summary(before), "retained": distance_summary(before[keep])},
                             "after": {"raw": distance_summary(after), "retained": distance_summary(after[keep])},
                             "quality": {"before": quality_before, "after": quality_after},
@@ -109,7 +108,7 @@ def main(argv=None):
         }
         summary[sample]["p95_improved_leaves"] = sum(r["after"][sample]["p95"] < r["before"][sample]["p95"] for r in records)
     source_paths = sorted((ROOT / "src/maize_leaf").glob("*.py")) + [Path(__file__)]
-    source_hashes = {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+    source_hashes = {p.relative_to(ROOT).as_posix(): sha256_file(p)
                      for p in source_paths}
     report = {"created_utc": datetime.now(timezone.utc).isoformat(),
               "git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),

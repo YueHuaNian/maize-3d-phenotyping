@@ -10,8 +10,6 @@
     python scripts/refine_surface_support.py --source outputs/archive/... --output outputs/maize_supported
 """
 import argparse
-import csv
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,7 +25,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".vendor")]
 import numpy as np
 from scipy.spatial import cKDTree, Delaunay
 from maize_leaf.geometry import clean_leaf_points, project_points_to_curve
-from maize_leaf.io import read_ply, write_ply, write_obj, write_json
+from maize_leaf.io import read_ply, sha256_file, write_csv, write_ply, write_obj, write_json
 from maize_leaf.surface import MaizeLeafModel, COLORS, REGIONS, restrict_to_scan_support, triangle_areas
 from maize_leaf.quality import audit_model
 
@@ -107,7 +105,7 @@ def export_supported_leaf(source, target, plant, leaf):
               "support_review_required": bool(after["support"]["far_area_fraction"] > .05),
               "support_radius": support_radius, "support_policy": policy,
               "tip_completion_status": "unobserved_extension_withheld" if model.open_tip else "observed_terminal",
-              "baseline_model_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+              "baseline_model_sha256": sha256_file(path)}
     target.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source / f"{key}_points.ply", target / f"{key}_points.ply")
     model.save(target / f"{key}_model.npz")
@@ -159,10 +157,7 @@ def main():
         raise ValueError("No matching leaves")
     finalize_output(args.output)
     flat = [{**{k: v for k, v in t.items() if not isinstance(v, (dict, list))}, **t["area_fractions"]} for t in traits]
-    with (args.output / "traits.csv").open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=sorted(set().union(*(r.keys() for r in flat))))
-        writer.writeheader()
-        writer.writerows(flat)
+    write_csv(args.output / "traits.csv", flat, sorted(set().union(*(r.keys() for r in flat))))
     print(f"Exported {len(records)} supported models to {args.output}", flush=True)
 
 

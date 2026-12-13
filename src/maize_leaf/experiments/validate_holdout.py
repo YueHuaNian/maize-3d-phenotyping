@@ -5,7 +5,6 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-import csv
 import hashlib
 import json
 import os
@@ -23,7 +22,7 @@ import numpy as np
 import scipy
 from scipy.spatial import cKDTree
 from maize_leaf.geometry import clean_leaf_points, fit_stem_centerline, project_points_to_curve
-from maize_leaf.io import discover, load_pair, write_json
+from maize_leaf.io import discover, load_pair, sha256_file, write_csv, write_json
 from maize_leaf.morphology import MaizeShapePrior
 from maize_leaf.surface import MaizeLeafModel, ModelConfig, fit_leaf
 from maize_leaf.validation import SCENARIOS, occlusion_masks, point_mesh_distances, summarize_distances, holdout_alerts
@@ -32,7 +31,7 @@ from maize_leaf.validation import SCENARIOS, occlusion_masks, point_mesh_distanc
 def source_hashes():
     """记录当前算法模块与验证驱动的源码哈希。"""
     files = sorted((ROOT / "src/maize_leaf").glob("*.py")) + [Path(__file__)]
-    return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    return {p.relative_to(ROOT).as_posix(): sha256_file(p) for p in files}
 
 
 def fit_one_leaf(job):
@@ -165,7 +164,7 @@ def evaluate_holdout(input_root, output_dir, max_leaves=None, workers=6, plants=
     out.mkdir(parents=True, exist_ok=True)
     hashes = source_hashes()
     pairs = [p for p in discover(input_root) if not plants or p[0] in plants]
-    inputs = [{"plant": name, "files": [{"name": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+    inputs = [{"plant": name, "files": [{"name": p.name, "sha256": sha256_file(p)}
                                          for p in (txt, csv_path)]} for name, txt, csv_path in pairs]
     cfg = ModelConfig()
     manifest = {"source_sha256": hashes, "inputs": inputs, "config": asdict(cfg),
@@ -208,10 +207,8 @@ def evaluate_holdout(input_root, output_dir, max_leaves=None, workers=6, plants=
                   + ", ".join(f"{r['scenario']}={r['status']}" for r in result), flush=True)
     records.sort(key=lambda r: (r["plant"], r["leaf_id"], SCENARIOS.index(r["scenario"])))
     fields = list(dict.fromkeys(k for r in records for k in r))
-    with (out / "per_leaf_errors.csv").open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows({k: (";".join(v) if isinstance(v, list) else v) for k, v in r.items()} for r in records)
+    rows = ({k: ";".join(v) if isinstance(v, list) else v for k, v in r.items()} for r in records)
+    write_csv(out / "per_leaf_errors.csv", rows, fields)
     summary = summarize(records)
     report = {"created_utc": datetime.now(timezone.utc).isoformat(),
               "git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),

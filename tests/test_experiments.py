@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from maize_leaf.experiments import VALIDATION_TASKS, dispatch
-from maize_leaf.experiments import experiment_tip_policy
+from maize_leaf.experiments import denoising, experiment_tip_policy
 import maize_leaf.surface as surface
 
 
@@ -43,6 +43,33 @@ class ExperimentEntryTests(unittest.TestCase):
             for name in names:
                 function = getattr(module, name)
                 self.assertIs(pickle.loads(pickle.dumps(function)), function)
+
+    def test_filtered_fit_uses_a_local_clean_cache(self):
+        points, normals = object(), object()
+        original = surface.clean_leaf_points
+
+        def check_fit(*args, **kwargs):
+            self.assertIs(surface.clean_leaf_points, original)
+            self.assertEqual(kwargs["_geometry_cache"]["clean"], (points, normals))
+            return "model"
+
+        with patch.object(denoising, "fit_leaf", side_effect=check_fit):
+            result = denoising.fit_filtered_leaf(points, None, normals, None, None, 1)
+        self.assertEqual(result, ("model", points))
+
+    def test_denoising_scan_summary_preserves_both_result_formats(self):
+        prefix = ("test", "plant", 1, True, 1., 2., 3., 4., 5.)
+        failed = ("test", "plant", 2, False, "fit failed")
+        sor = denoising.summarize_scans([(*prefix, 7., 8., None), failed])
+        cluster = denoising.summarize_scans(
+            [(*prefix, 6., 7., 8., 100, None), failed], include_cluster_stats=True,
+        )
+        self.assertEqual(cluster.pop("med_comp_length"), 6.)
+        self.assertEqual(cluster.pop("total_kept_points"), 100)
+        self.assertEqual(sor, cluster)
+        self.assertEqual(sor["med_max_width"], 7.)
+        self.assertEqual(sor["med_surface_area"], 8.)
+        self.assertEqual(sor["failed_details"], ["plant_L2: fit failed"])
 
     def test_tip_ablation_is_confined_to_spawned_worker(self):
         """检查显式消融只修改子进程，不污染导入它的主进程。"""

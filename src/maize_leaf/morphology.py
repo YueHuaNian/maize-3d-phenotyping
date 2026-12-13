@@ -12,7 +12,6 @@ References:
 """
 from dataclasses import dataclass, asdict
 import numpy as np
-from scipy.interpolate import BSpline
 from scipy.optimize import least_squares
 from .geometry import MovingFrame, double_reflection_rmf, fit_pspline_gcv, unit
 

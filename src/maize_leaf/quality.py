@@ -5,7 +5,7 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
-from .surface import leaf_mesh_grid, surface_orientation_diagnostics, triangle_areas
+from .surface import surface_orientation_diagnostics, triangle_areas
 
 
 def surface_support_diagnostics(model, points, nu=90, nv=25):

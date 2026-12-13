@@ -17,8 +17,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
-import hashlib
 from html import escape
 import json
 import os
@@ -34,6 +32,7 @@ os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".cache" / "matplotlib"))
 import numpy as np
 import scipy
 
+from maize_leaf.io import read_csv, sha256_file, write_csv
 from maize_leaf.ideotype import (
     DEFAULT_ALPHA,
     DEFAULT_ARCH_TARGETS,
@@ -50,25 +49,10 @@ from maize_leaf.ideotype import (
 )
 
 
-def _sha256(path: Path) -> str:
-    """计算单个文件的 SHA-256 摘要用于溯源记录。"""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _read_csv(path: Path) -> list[dict]:
-    """按 UTF-8（兼容 BOM）读取 CSV 为字典列表。"""
-    with path.open("r", encoding="utf-8-sig", newline="") as f:
-        return list(csv.DictReader(f))
-
-
 def _write_csv(path: Path, rows: list[dict], fieldnames: list[str]) -> None:
     """按固定字段顺序写出 CSV。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        w.writeheader()
-        for row in rows:
-            w.writerow({k: row.get(k, "") for k in fieldnames})
+    write_csv(path, rows, fieldnames, encoding="utf-8", extrasaction="ignore")
 
 
 def load_joined_inputs(phenotypes_dir: Path, classification_csv: Path):
@@ -80,10 +64,10 @@ def load_joined_inputs(phenotypes_dir: Path, classification_csv: Path):
         if not p.is_file():
             raise FileNotFoundError(f"Required input file not found: {p}")
 
-    leaf_traits = _read_csv(leaf_traits_path)
-    plant_traits = _read_csv(plant_traits_path)
-    envelopes = _read_csv(envelopes_path)
-    cls_rows = _read_csv(classification_csv)
+    leaf_traits = read_csv(leaf_traits_path)
+    plant_traits = read_csv(plant_traits_path)
+    envelopes = read_csv(envelopes_path)
+    cls_rows = read_csv(classification_csv)
 
     cls_map = {}
     for r in cls_rows:
@@ -104,10 +88,10 @@ def load_joined_inputs(phenotypes_dir: Path, classification_csv: Path):
         joined_leaves.append(merged)
 
     hashes = {
-        "leaf_traits.csv": _sha256(leaf_traits_path),
-        "plant_traits.csv": _sha256(plant_traits_path),
-        "plant_envelopes.csv": _sha256(envelopes_path),
-        "leaf_classifications.csv": _sha256(classification_csv),
+        "leaf_traits.csv": sha256_file(leaf_traits_path),
+        "plant_traits.csv": sha256_file(plant_traits_path),
+        "plant_envelopes.csv": sha256_file(envelopes_path),
+        "leaf_classifications.csv": sha256_file(classification_csv),
     }
     return plant_traits, envelopes, joined_leaves, hashes
 
@@ -285,8 +269,8 @@ def main():
         },
         "input_sha256": input_hashes,
         "source_sha256": {
-            "src/maize_leaf/ideotype.py": _sha256(ROOT / "src" / "maize_leaf" / "ideotype.py"),
-            "scripts/compute_index.py": _sha256(ROOT / "scripts" / "compute_index.py"),
+            "src/maize_leaf/ideotype.py": sha256_file(ROOT / "src" / "maize_leaf" / "ideotype.py"),
+            "scripts/compute_index.py": sha256_file(ROOT / "scripts" / "compute_index.py"),
         },
         "parameters": {
             "alpha": float(args.alpha),
