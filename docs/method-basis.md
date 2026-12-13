@@ -1,279 +1,447 @@
-# 数学与生理依据
+# 玉米三维表型的计算方法、参数与研究依据
 
-本文说明[技术路线](路线.md)中每种方法为什么使用、具体怎么算、证据能支持到哪里。核对日期：**2026-11-25**；适用对象为当前代码和本地 14 株、90 片叶的数据。
+[项目首页](../README.md) · [技术路线](路线.md) · [结果字段与实例](method.md) · [运行脚本](../scripts/README.md) · [复现实验](../src/maize_leaf/experiments/README.md)
 
-**文献原理、几何定义、本项目参数分开说明。** 点云去噪和曲面拟合属于数值方法；叶角、叶形等有植物形态与生理研究背景；将这些量组合成当前三类标签，则是本项目的建模方案。
+**哪些量来自扫描，哪些量靠几何模型估计，哪些量取决于目标株型的定义？** 例如，叶片与茎秆的夹角来自两个局部方向，15% 决定从多长的叶基估计方向，25° 则决定评分时容许多大的偏差。改变前者会改变测量值，改变后者会改变得分。
 
-## 数学依据
+| 想核对的内容 | 对应章节 |
+|---|---|
+| 点被保留或剔除的原因 | [一、去噪](#一去噪尺度从哪里来) |
+| 茎秆、中脉和叶面怎样拟合 | [二、曲线与标架](#二从点到曲线与局部标架) · [三、连续叶面](#三从叶宽到连续叶面) |
+| 叶尖、缺边和质量标记 | [四、边界与质量](#四边界和质量怎样判定) |
+| 茎叶角、曲率、方向熵 | [五、单叶表型](#五单叶表型怎样测量) |
+| 冠层包络、投影和受光 | [六、冠层几何](#六从投影到冠层几何) |
+| 类别、指数和参数影响 | [七、分类](#七五因素怎样决定类别) · [八、评分](#八从单叶符合度到整株指数) · [九、证据来源](#九怎样理解参数的依据) |
 
-### 1. 欧氏聚类：用空间连接识别零散块
+### 符号与单位
 
-**原理与选择理由：** 将点作为图的顶点，两点距离不超过半径就连边，求连通分量。它直接利用局部空间连接关系，适合先剔除独立小块；KD-tree 用于加速邻域搜索。原理见 [PCL 欧氏聚类文档](https://pointclouds.org/documentation/tutorials/cluster_extraction.html)。
+| 符号 | 含义 |
+|---|---|
+| `p`、`δ` | 三维扫描点、当前点集的中位最近邻间距 |
+| `s`、`v` | 叶面纵向参数和横向相对位置，横向由 −1 到 1，0 为中心 |
+| `L_obs`、`L` | 观测段和当前活动域的纵向参数长度。表型表中的叶长另按三维中心曲线求弧长 |
+| `W`、`w(s)` | 叶宽模型的最大宽度和沿程宽度 |
+| `h`、`z` | 归一化高度和输入坐标系中的实际高度。叶基高度与冠层分层的归一化范围不同 |
+| `θ`、`P`、`H`、`D` | 基部茎叶角、同株相对投影面积、俯仰熵和归一化远端高差 |
 
-本项目先对单叶去重，再计算：
+长度沿用输入坐标单位。面积、平均曲率和高斯曲率的量纲分别是长度的平方、倒数和平方倒数。程序输出的角度用度表示。下面公式省略了部分防止零除的数值下限，边界处理以链接的实现为准。
 
-```math
-\delta=\mathrm{median}_i\min_{j\ne i}\|p_i-p_j\|,\qquad
-D=\|Q_{0.99}(p)-Q_{0.01}(p)\|,\qquad
-r=\max(5\delta,0.02D).
-```
+## 一、去噪尺度从哪里来
 
-其中分位数逐坐标计算。距离项都具有长度单位，整体缩放点云时，连接半径也同比缩放。用分位范围代替最大最小范围，可以减少少量远处飞点对半径的影响。
+### 连接半径与最小点簇
 
-**本地改动：** 最大块始终保留，其他块点数至少达到 `max(20, floor(0.01N))` 才保留。这里的系数和点数门槛来自本地标定，不是 PCL 规定的通用数值。源码：[`geometry.py::_euclidean_clusters`](../src/maize_leaf/geometry.py)。
-
-### 2. MAD-SOR：用稳健邻域距离识别毛刺
-
-**原理与选择理由：** SOR 根据点到近邻的平均距离识别稀疏离群点。本项目将普通均值、标准差阈值改为中位数、MAD 阈值，并逐断片计算，减少离群距离及块间密度差异的影响。原始 SOR 见 [PCL 文档](https://pointclouds.org/documentation/tutorials/statistical_outlier.html)，稳健尺度定义见 [NIST MAD 文档](https://www.itl.nist.gov/div898/software/dataplot/refman2/auxillar/mad.htm)。
-
-```math
-d_i=\frac1K\sum_{j\in N_K(i)}\|p_i-p_j\|,\quad
-m=\mathrm{median}(d_i),\quad
-\mathrm{MAD}=\mathrm{median}|d_i-m|.
-```
-
-保留条件为：
+叶片可能被遮挡成几个断片，也可能混入与主体分离的小点簇。[欧氏聚类](https://pointclouds.org/documentation/tutorials/cluster_extraction.html)把给定距离内的点连边，再求图的连通分量。项目先精确去重，分别计算局部点间距和整片叶的空间尺度。
 
 ```math
-d_i\le m+3.5\times1.4826\mathrm{MAD},\qquad K=8.
+\delta = \operatorname{median}_{i}\min_{j\ne i}\lVert p_i-p_j\rVert
 ```
-
-`1.4826 ≈ 1/Φ⁻¹(0.75)` 是正态分布下把 MAD 换成标准差尺度的系数；它不说明扫描误差一定正态。`K=8`、`3.5` 和删除过多时撤销的保护规则，是本项目设置。MAD 退化时回退到普通标准差。源码：[`geometry.py::sor_filter / clean_leaf_points`](../src/maize_leaf/geometry.py)。
-
-### 3. 中心线与中脉：在贴合点和保持平滑之间取平衡
-
-**P-spline：** 用 B 样条表达曲线，通过下列形式的目标拟合：
 
 ```math
-\min_c\ \|W^{1/2}(y-Bc)\|^2+\lambda\|D_2c\|^2.
+D_{\mathrm{rob}}=\lVert Q_{0.99}(\mathbf{p})-Q_{0.01}(\mathbf{p})\rVert,
+\qquad r=\max(5\delta,0.02D_{\mathrm{rob}})
 ```
 
-第一项要求曲线贴近数据，第二项抑制相邻系数的剧烈变化。程序用广义交叉验证（GCV）选择平滑强度，并在相应调用中约束系数范围。选择理由是扫描中心点有噪声，而后续角度计算需要连续方向。方法依据为 [Eilers 与 Marx（1996）](https://doi.org/10.1214/ss/1038425655)。这是数值平滑约束，没有假定玉米茎叶服从样条生长规律。
+分位数分别沿 X、Y、Z 轴求取。用分位数包围盒降低了远处孤立点对连接半径的影响。最大连通簇始终保留，其余连通簇至少包含 `max(20, floor(0.01 × N))` 个点，N 为去重后点数。
 
-**L1 骨架：** 局部中心可由加权距离和最小化表示：
+### 为什么在各断片内做 MAD-SOR
+
+点密度沿叶片变化。把稀疏叶尖和密集叶身放在一起估计阈值，可能把有效叶尖当作离群点。[PCL 统计滤波](https://pointclouds.org/documentation/tutorials/statistical_outlier.html)以点到近邻的平均距离识别稀疏离群点。项目在每个保留断片内分别估计分布，用中位数和中位绝对偏差减小极端值的影响。
 
 ```math
-\min_x\sum_j w_j\|x-p_j\|.
+d_i=\frac{1}{k}\sum_{j\in N_k(i)}\lVert p_i-p_j\rVert,\qquad
+m=\operatorname{median}(d_i)
 ```
-
-程序借鉴 [Huang 等（2013）](https://doi.org/10.1145/2461912.2461913)的局部 L1 吸引与排斥思想，再用近邻图路径排序、平滑曲线和主轴回退形成中脉。该实现包含项目自己的采样、连接和回退规则，文献不保证本地骨架一定等于解剖学中脉。
-
-源码：[`geometry.py::fit_pspline_gcv / fit_stem_centerline / l1_medial_skeleton / extract_midrib`](../src/maize_leaf/geometry.py)。
-
-### 4. 局部坐标与叶宽：把长条叶片写成可计算的表面
-
-沿参考中脉建立切向、横向和法向。用 [Wang 等（2008）](https://doi.org/10.1145/1330511.1330513)的双反射方法生成最小旋转标架，再按扫描法向调整滚转。选择它是为了减少坐标架自身引入的突然转动；调整后的坐标架仍允许表达实测叶面扭转。
-
-在活动参数域中，叶面可概括为：
 
 ```math
-S(s,v)=C(s)+r(s,v)b(s)+q(s,v)n(s).
+\sigma_{\mathrm{rob}}=1.4826\,\operatorname{median}|d_i-m|,
+\qquad T=m+3.5\,\sigma_{\mathrm{rob}}
 ```
 
-这里 `s` 表示沿叶长的位置，`v` 表示横向位置，`r` 控制左右宽度，`q` 表示相对参考面的起伏；源码另有左右边界缩放和叶尖收束处理。
+默认 `k = 8`，保留平均距离不超过 T 的点。1.4826 来自 [NIST 的 MAD 正态尺度换算](https://www.itl.nist.gov/div898/software/dataplot/refman2/auxillar/mad.htm)。当稳健尺度接近零时回退到标准差。少于 20 点的断片跳过滤波。若过滤后不足 `max(15, floor(0.75 × 断片点数))`，保留整个断片。
 
-**叶宽选择理由：** 草本长条叶片可用“宽度随纵向位置变化”描述。包含玉米实测样本的 [Dornbusch 等（2011）](https://doi.org/10.1093/aob/mcq181)支持将叶形分成基部、远端两段建模。本项目按叶基到叶尖的方向重新参数化，使用分段幂函数并结合左右观测包络，配置的先验均值不能冒充原论文实测常数。
+实现见 [geometry.py](../src/maize_leaf/geometry.py) 的 `_euclidean_clusters`、`sor_filter` 和 `clean_leaf_points`。参数实验分别见[聚类半径与次簇规模](validation/euclidean_cluster_calibration_2026-11-25.json)和[统计滤波配置](validation/sor_calibration_2026-11-24.json)。复核历史结果时要看报告中的半径定义，部分实验保留了全包围盒方案作为对照。
 
-源码的参考宽度函数分为两段。基部到最大宽度位置：
+## 二、从点到曲线与局部标架
+
+### 让茎秆中心线既能弯曲又能稳定测角
+
+[茎秆拟合](../src/maize_leaf/geometry.py)沿 Z 轴分层，取各层中位位置作为中心节点。令 B 为样条基矩阵，C 为控制点，Y 为观测节点，D₂ 为二阶差分矩阵。拟合目标由加权残差和相邻控制点的二阶差分组成。
 
 ```math
-\frac{w(u)}{W}=1-(1-k_{\mathrm{lig}})\left(\frac{x_m-u}{x_m}\right)^{c_2},\qquad 0\le u\le x_m.
+\min_C\;\lVert W_{\mathrm{obs}}^{1/2}(Y-BC)\rVert_F^2
++\lambda\lVert D_2 C\rVert_F^2
 ```
 
-最大宽度位置到叶尖：
+平滑参数越大，控制点序列越接近线性变化。程序在给定范围内用广义交叉验证（GCV）选取平滑强度。下面的 MSE 是加权残差均方，edf 是平滑矩阵的迹，n 是节点数。
 
 ```math
-\frac{w(u)}{W}=1-\left(\frac{u-x_m}{1-x_m}\right)^{c_1},\qquad x_m<u\le1.
+\operatorname{GCV}(\lambda)=
+\frac{\operatorname{MSE}(\lambda)}
+{\left(1-\operatorname{edf}(\lambda)/n\right)^2}
 ```
 
-其中 `u=s/L`，`W` 为参考最大宽度，`x_m` 为最大宽度位置，`k_lig` 为基部宽度比例，`c₁、c₂` 控制两段的形状。实际叶宽还受观测包络约束。拟合将观测宽度残差和标准化先验残差一起交给 `soft_l1` 稳健损失处理，先验惩罚强度和参数边界属于本地正则化设置。
+茎秆中心线最多使用 8 个基函数，平滑参数在 0.1 到 100000 之间搜索。重建中脉与延伸段时分别选择相应的参数范围。原理见 [Eilers 与 Marx（1996）](https://doi.org/10.1214/ss/1038425655)。
 
-内部叶形拟合还比较固定长度和可延长长度模型，使用 `BIC=n·ln(RSS/n)+k·ln(n)`，要求 BIC 改善超过 `4` 才采用延长参数。[Kass 与 Raftery（1995）](https://doi.org/10.1080/01621459.1995.10476572)讨论了 BIC 与 Bayes 因子的近似关系；这里的稳健带先验拟合、分箱宽度残差和阈值 `4` 构成工程判据，不能直接解读成真实缺失长度的后验概率。默认流程随后限制活动域为扫描范围，不把内部估计的延长段用于最终测量。
+### 从弯曲点集取得纵向坐标
 
-源码：[`geometry.py::build_normal_aligned_frame`](../src/maize_leaf/geometry.py)、[`morphology.py::DornbuschBlade / extract_width_profile`](../src/maize_leaf/morphology.py)、[`surface.py::MaizeLeafModel.evaluate`](../src/maize_leaf/surface.py)。
+沿一根直轴排序可能把回弯的叶尖排到叶身中间。程序利用 [L1 中值骨架](https://www.cs.sfu.ca/~haoz/pubs/huang_sig13_l1skel.pdf)、近邻图路径及不同轴向候选估计中脉。路径从靠近茎秆的一端开始，以平滑曲线近似，再投影扫描点获得纵向位置。
 
-### 5. 薄板样条：平滑表示叶面起伏
+沿中脉建立切向、横向和法向三个方向。双反射旋转最小标架使相邻截面的坐标系平缓变化，随后结合有用的法向观测调整横向和法向。这样，叶片自身的变化可以在随中脉移动的局部坐标系中表达。数学方法见 [Wang 等（2008）](https://hub.hku.hk/handle/10722/152386)。
 
-**原理与选择理由：** 对局部高度场拟合，在贴合代表点的同时惩罚过度弯折。二维薄板样条的核为 `φ(r)=r²ln(r)`，在零处连续取零；其经典平滑目标可写为：
+## 三、从叶宽到连续叶面
+
+### 分段叶宽函数
+
+[Dornbusch 等（2011）](https://pmc.ncbi.nlm.nih.gov/articles/PMC3077976/)用实测小麦、大麦和玉米叶片研究经验叶形模型。[项目实现](../src/maize_leaf/morphology.py)用相对纵向位置 `u = s/L`、最宽位置 `x_m`、叶基宽度比例 `k_lig` 及两个形状指数表示叶宽。基段用 `c_2`，远端用 `c_1`。
 
 ```math
-\min_f\ \sum_i(y_i-f(u_i,v_i))^2+
-\lambda\iint(f_{uu}^2+2f_{uv}^2+f_{vv}^2)\,du\,dv.
+\frac{w(u)}{W} =
+\begin{cases}
+1-(1-k_{\mathrm{lig}})\left(\dfrac{x_m-u}{x_m}\right)^{c_2}, & 0\le u\le x_m,\\
+1-\left(\dfrac{u-x_m}{1-x_m}\right)^{c_1}, & x_m<u\le 1.
+\end{cases}
 ```
 
-薄板样条的变分依据见 [Duchon（1977）](https://doi.org/10.1007/BFb0086566)。本项目对分箱中位代表点拟合，用广义最大似然（GML）选择平滑强度；GCV 与 GML 的依据见 [Wahba（1985）](https://doi.org/10.1214/aos/1176349743)。
-
-这里的“薄板”是数学平滑模型，程序没有输入弹性模量、厚度或载荷，因此没有求解真实叶片的力学变形。GML 也不保证所有缺失区域恢复正确。源码：[`surface.py::ThinPlateSplineGCV / _aggregate_tps_bins`](../src/maize_leaf/surface.py)。
-
-### 6. 选模、收边和质量检查：用观测约束模型
-
-**选择理由：** 单看“点到面”的距离，可能保留一张外扩过大的叶面，所以还比较“面到点”的支撑距离。
-
-候选排序分数为：
+基部宽度为最大宽度乘以 `k_lig`，两段在最宽处相接。对宽度函数积分可得 `form_factor_alpha`。
 
 ```math
-J=Q_{0.95}(d_{p\to S})+0.5Q_{0.50}(d_{p\to S})+
-\mathrm{mean}_{A}(d_{S\to p}).
+\alpha_{\mathrm{shape}}=
+x_m\left(1-\frac{1-k_{\mathrm{lig}}}{c_2+1}\right)
++(1-x_m)\frac{c_1}{c_1+1}
 ```
 
-点到面距离由密集曲面采样点的最近距离近似，反向项按三角面面积加权。它是本项目的工程评分，不是概率似然；通过方向筛选后按分数顺序接受通过质量检查的候选。
+这个系数描述参考叶宽轮廓。实际三维叶面积由活动曲面上的三角形求和，包含横向起伏与边界修正。两个指标用途不同。评分命令中的 `--alpha` 另指株型权重。
 
-5 个候选中的联合优化方案，把点位置、扫描法向、左右边缘、中脉弯曲及先验等残差组合后，用 `soft_l1` 最小二乘调整。残差组合及权重见 [`joint.py::joint_optimize_geometry`](../src/maize_leaf/joint.py)，属于本项目模型设计；是否采用这个候选由上述观测评分和质量检查决定。
+### 叶尖长度怎样估计
 
-左右边界来自各段横向坐标的 2%/98% 分位及点距余量，活动长度限制在观测范围。数学理由是缺失区域缺少直接观测约束，需要显式限定估计范围；该保守策略的本地证据见[遮挡测试](validation/holdout_2026-11-25.json)和[支撑域验证](validation/classification_feedback_2026-11-25.json)。
-
-源码：[`surface.py::fit_leaf / restrict_to_scan_support`](../src/maize_leaf/surface.py)、[`quality.py`](../src/maize_leaf/quality.py)。
-
-### 7. 叶长、面积与茎叶角：使用几何定义
-
-令模型表面中心轨迹 `M(s)=S(s,0)`，叶长由弧长计算：
+程序先拟合长度固定为观测长度的模型。若允许补全且末端宽比大于 0.22，再尝试长度可变的模型。末端宽比用最后至多三个宽度观测的中位数除以宽度观测的第 95 百分位数计算。自由长度上界取观测长度的 1.45 倍和先验估计长度的 1.15 倍中较小者。
 
 ```math
-L=\int\|M'(s)\|\,ds.
+\mathrm{BIC}=n\log(\mathrm{RSS}/n)+k\log n
 ```
 
-程序对中心轨迹采样、平滑后数值求长。三角面顶点为 `a,b,c` 时，面积及叶面积为：
+RSS 为标准化宽度残差平方和，n 为截面数，固定长度和自由长度模型分别有 5 和 6 个待估参数。只有固定长度模型的 BIC 减去自由长度模型的 BIC 大于 4，才采纳延伸估计。`boundary_limited` 表示估计触及人为长度上界。[Kass 与 Raftery（1995）](https://doi.org/10.1080/01621459.1995.10476572)讨论模型证据的解释，阈值与边界策略由项目设置。
+
+是否估计出更长的参考叶形，与最终导出多长的曲面分两步决定。启用保守支撑域时，导出的活动纵向范围仍受观测末端约束。
+
+### 用薄板样条拟合局部起伏
+
+给定中脉位置和局部标架，叶面可以写成中脉位置、横向偏移、法向起伏之和。这里 b 为横向单位向量，n 为法向单位向量，y 为带符号的横向距离。
 
 ```math
-A_f=\tfrac12\|(b-a)\times(c-a)\|,\qquad A=\sum_f A_f.
+\mathbf S(s,v)=\mathbf M(s)+y(s,v)\mathbf b(s)+f(s,v)\mathbf n(s)
 ```
 
-令 `t̂_s` 为叶基附近向上的茎秆单位切向；将叶基前 15% 范围内的叶面纵向单位切向按面积平均，再归一化为 `t̂_b`。茎叶角为：
+[曲面模块](../src/maize_leaf/surface.py)把扫描点投到局部坐标，按纵横向参数分箱取代表点，再用薄板样条（TPS）拟合法向高度。对二维坐标 x，核函数和拟合面写作
 
 ```math
-\theta=\arccos(\hat t_s\cdot\hat t_b),\qquad 0\le\theta\le180^\circ.
+U(r)=r^2\log r,\quad U(0)=0
 ```
-
-**选择理由：** 弧长跟随弯曲叶片，面积累加跟随三维叶面；基部方向平均可降低单点导数波动。它保留对基部张开方向的测量，但整片叶尖的垂落不能完全由一个基部角度代表。植物依据见下文；15% 窗口属于项目估计设置。
-
-源码：[`traits.py::midrib_pose_and_curvature / basal_surface_stem_leaf_angle`](../src/maize_leaf/traits.py)、[`surface.py::triangle_areas`](../src/maize_leaf/surface.py)。
-
-### 8. 投影面积与高度：保持定义和单位清楚
-
-**水平投影：** 由平面投影的余弦关系得到：
 
 ```math
-A_\mathrm{proj}=\sum_f A_f|n_f\cdot e_z|,\qquad
-P_i=\frac{A_{\mathrm{proj},i}}{\max_{j\in\text{同株}}A_{\mathrm{proj},j}}.
+f(\mathbf x)=a_0+\mathbf a^\top\mathbf x+
+\sum_{i=1}^{m}w_i U(\lVert\mathbf x-\mathbf x_i\rVert)
 ```
 
-`n_f` 是面片单位法向。该值把各面片投影相加，重叠部分重复计入；叶片折叠、倾斜和实际大小都会影响结果。选择同株归一化是为了保留株内相对大小，不能把 `P` 单独解释成展开比例、真实面积比例或光合效率。投影并集另由光栅化计算，二者没有混用。
-
-**相对着生高度与远端高差：**
+将仿射部分分离后，设约束子空间内的核特征值为 μ，观测在对应基上的坐标为 z。代码通过最小化以下广义最大似然（GML）目标选择平滑强度。
 
 ```math
-h_i=\mathrm{clip}\left(\frac{z_{\mathrm{base},i}-z_{\mathrm{stem,min}}}{z_{\mathrm{stem,max}}-z_{\mathrm{stem,min}}},0,1\right),\qquad
-\Delta z_i=z_{\mathrm{far},i}-z_{\mathrm{base},i}.
+J(\lambda)=\left(\sum_{i=1}^{q}\frac{z_i^2}{\mu_i+\lambda}\right)
+\exp\left(\frac{1}{q}\sum_{i=1}^{q}\log(\mu_i+\lambda)\right)
 ```
 
-其中 `z_far,i` 为叶面网格上距茎秆中心线三维欧氏距离最远顶点的 `Z` 坐标。选择 `h` 是为了提供株内位置线索并消除整体长度尺度（依赖扫描茎秆范围，不等于叶序或叶龄）；选择 `Δz` 是为了用带符号的高度差直接区分叶片远端整体上扬（`Δz>0`）还是下垂（`Δz<0`），补充无方向俯仰熵的不足。`Δz` 沿用输入点云坐标单位，随叶片与植株绝对尺寸变化。
+曲线使用 GCV，叶面高度使用 GML。类名 `ThinPlateSplineGCV` 沿用既有接口。原理见 [Duchon（1977）](https://doi.org/10.1007/BFb0086566) 和 [Wahba（1985）](https://doi.org/10.1214/aos/1176349743)。
 
-源码：[`traits.py::element_projected_area / far_end_height_diff / extract_plant_phenotypes`](../src/maize_leaf/traits.py)。
+## 四、边界和质量怎样判定
 
-### 9. 俯仰熵：度量方向分散，而非下垂程度
+### 主流程和实验配置的区别
 
-沿叶长的单位切向为 `t̂(s,v)`，俯仰角为：
+[命令行入口](../src/maize_leaf/cli.py)默认启用 `conservative_support`。程序沿纵向估计左右半宽，各自增加两倍点间距的余量，再按参考半宽换算比例，用分段三次插值连接截面。活动域末端取观测长度与参考叶长中较小者，保留缺少支撑的开放叶尖。
+
+直接构造 `ModelConfig()` 时，`conservative_support` 的默认值为 `False`。[遮挡留出](../src/maize_leaf/experiments/validate_holdout.py)使用这套配置，便于观察隐藏区域的估计行为。解释留出结果时先检查 `manifest.json`。`--no-tip-completion` 控制是否估计延伸长度，`--allow-unobserved-completion` 控制是否放开观测域限制。
+
+### 选模时为什么看两个方向的距离
+
+同一片叶使用同一组保留点比较候选。先筛掉局部方向翻转的曲面。对其余候选，从扫描点到密集采样曲面计算距离中位数和第 95 百分位数，再从观测段的三角形中心到扫描点计算面积加权平均距离。
 
 ```math
-\varphi=\arcsin(\hat t\cdot e_z),\qquad -90^\circ\le\varphi\le90^\circ.
+J_{\mathrm{fit}}=d_{95}+\tfrac{1}{2}d_{50}+\bar d_{\mathrm{support}}
 ```
 
-把该范围等分成 `B=12` 档，按叶面面积计算每档比例 `p_b`：
+程序按这个量从小到大检查候选，优先采用通过质量检查的结果。第一类距离可以发现点云附近缺少曲面，反向距离能发现曲面延伸到缺少点云的位置。常规贴合检查用 220 × 61 的密集采样近似曲面距离。遮挡验证另用隐藏点到三角形的距离。
+
+### 区域标签与复核阈值
+
+网格顶点先在纵向位置与物理横向距离组成的平面内判断是否在观测点凸包中，再检查三维最近点距离。设 Δs、Δv 为按叶长和最大宽度估算的两个网格步长。
 
 ```math
-p_b=\frac{\int_{\varphi\in b}dA}{\int dA},\qquad
-H=-\frac{\sum_{b:p_b>0}p_b\ln p_b}{\ln B}.
+r_{\mathrm{support}}=\max\left(2.5\delta,0.75\max(\Delta s,\Delta v)\right)
 ```
 
-熵定义依据 [Shannon（1948）](https://people.math.harvard.edu/~ctm/home/text/others/shannon/entropy/entropy.pdf)；面积权重使统计对象是叶面面积，而不是某一区域扫描点的数量。归一化后 `H∈[0,1]`。
+| 区域代码 | 判定 |
+|---|---|
+| 0，观测 | 在凸包内且最近扫描点距离不超过支撑半径 |
+| 1，插值 | 在凸包内但超出支撑半径 |
+| 2，外推 | 在凸包外，或超过纵向观测末端 |
 
-**为何选用：** 它给基部角度补充整片叶方向变化的信息。**证据边界：** 将该熵用于玉米叶姿分类是本项目指标设计，当前没有独立生理标签验证。整片笔直向上、水平或向下，方向都可能集中在一档而得到低熵；将俯仰角正负整体颠倒也不改变熵。因此它不是“下垂量”，更不是植物代谢或热力学熵。
+三角形取三个顶点中最大的区域代码。各类面积占比用对应三角形面积之和除以总面积。
 
-源码：[`entropy.py::surface_pitch_entropy_from_grid / model_pitch_entropy`](../src/maize_leaf/entropy.py)。
+[质量模块](../src/maize_leaf/quality.py)另做两项判定。这里 δ 在清洗后的保留点上计算。
 
-### 10. 加权 K-means++：按综合形态寻找原型
+- **贴合与几何检查。** 扫描点到曲面的第 95 百分位距离不超过 `max(6δ, 0.15 × 活动曲面最大宽度)`，并同时通过方向、有限坐标、连通性、边界、退化面和接缝检查，`quality_passed` 才为真。
+- **反向支撑复核。** 将距扫描点超过 `max(5δ, 0.10 × 叶宽模型最大宽度)` 的三角形中心对应面积加总。若占全部曲面面积超过 5%，标记 `support_review_required`。这个标记不自动删除叶片。
 
-先稳健缩放，再定义加权平方距离：
+
+## 五、单叶表型怎样测量
+
+### 叶长、面积与远端位置
+
+[表型模块](../src/maize_leaf/traits.py)沿曲面中心 `S(s, 0)` 分别在观测段和活动全长上采样 400 点，求相邻点间距离之和。前者写入 `observed_length`，后者写入 `completed_length`，包括活动域中保留的补全部分。重建用的参考中脉与最终曲面中心可能相差一段法向高度。
+
+对顶点为 a、b、c 的三角形，面积为下式。所有三角形的面积之和就是 `surface_area`。
 
 ```math
-\tilde x_{ij}=\frac{x_{ij}-\mathrm{median}(x_j)}{\mathrm{IQR}(x_j)},\qquad
-d_{ic}^2=\sum_{j=1}^{5}w_j(\tilde x_{ij}-\mu_{cj})^2,
-\qquad w=(1,1,1,1,1).
+A_i=\tfrac12\lVert(\mathbf b-\mathbf a)\times(\mathbf c-\mathbf a)\rVert
 ```
 
-IQR 退化时，代码回退到标准差或单位尺度。K-means 最小化样本到所分配中心的平方距离总和；K-means++ 用距离相关概率初始化中心，依据为 [Arthur 与 Vassilvitskii（2007）](https://theory.stanford.edu/~sergei/papers/kMeansPP-soda.pdf)。
+**远端点**的寻找过程分两步。先对每个叶面顶点求它到最近茎秆采样点的三维距离，再取这个距离最大的顶点。叶尖回弯时，远端点可能落在回弯之前。用远端点与叶基的有符号高差除以观测中心线长度，得到 `far_dz_norm`。
 
-**选择理由：** 当前目标是用少量形态特征建立可检查的典型中心，距离和中心都能解释。固定 `k=3` 对应项目预先定义的三类需求，不能据此推断玉米叶片天然存在三个离散生理状态。
+```math
+D=\operatorname{clip}\left(
+\frac{z_{\mathrm{far}}-z_{\mathrm{base}}}{\max(\ell_{\mathrm{obs}},10^{-6})},-1,1\right)
+```
 
-按中心茎叶角从小到大命名原型后，再施加[路线文档中的类别规则](路线.md#11将叶片分成紧缩舒展下垂)。最终标签属于“原型距离 + 顶部小叶条件”的组合判定。高度权重 `1.0`、远端高差权重 `1.0` 和规则中的 `0.5、0.15、2/3` 都没有由上述论文推导出来。
+正值表示远端点比叶基高。归一化后，两片长度不同的叶可以按相对于自身长度的抬升程度比较。
 
-源码：[`classification.py::RobustScaler / KMeansModel / contextual_predict`](../src/maize_leaf/classification.py)。
+### 同一片叶为什么有两个基部角
 
-### 11. 其他输出：各自测量什么
+茎秆方向取叶基附近中心线的向上单位切向。两个角度共享这个参照，差别在于怎样求叶片方向。
 
-以下量用于补充表型描述，当前主分类输入为 `θ、P、H、h、Δz`。
-
-| 输出 | 数学定义或计算方式 | 可以解释什么 |
+| 字段 | 叶片方向 | 用途 |
 |---|---|---|
-| 中脉曲率 | `κ=‖M′×M″‖/‖M′‖³`，积分得到总转弯程度 | 几何弯曲，不直接给出组织硬度 |
-| 曲面曲率 | 由第一、第二基本形式求平均曲率 `H_c`、高斯曲率 `K_G`，并计算 `∫H_c²dA` | 叶面起伏和弯折；这里 `H_c` 与俯仰熵 `H` 含义不同，没有材料参数就不能称为实际弹性能 |
-| 法向熵 | 将正负等价法向归到上半球，等立体角分箱后按面积计算 Shannon 熵；每格立体角为 `2π/B` | 补充叶面朝向分散程度；不是本项目主分类使用的俯仰熵 |
-| 方向可见面积、遮挡比 | 沿指定方向投影，用深度缓冲保留最近面，再累计像素面积 | 几何可见性；未计算透射、散射、太阳历程或光合反应 |
-| 冠层包络 | 按高度分层，取相对茎秆水平距离的 95% 分位 | 冠层展开范围；分箱数和分位值是统计口径 |
-| 质量权重 | `q=C_obs·exp(−e95/τ)`；`τ` 默认取有效正误差的中位数 | 覆盖率与贴合误差构成的工程权重，不是样本为真的概率；不作为主 K-means 的样本权重 |
+| `midrib_base_angle_deg` | 按弧长拟合平滑中心线，取起点切向 | 检查中脉刚离开叶基时的走向 |
+| `stem_leaf_angle_deg` | 对叶基一小块曲面上的纵向单位切向做面积加权，再归一化 | 默认分类与叶形评分 |
 
-上述计算见 [`traits.py`](../src/maize_leaf/traits.py) 和 [`entropy.py`](../src/maize_leaf/entropy.py)；向量夹角、叉积面积、曲率来自几何定义，派生的生理意义需要额外实验建立。
+默认窗口沿观测长度取前 15%，横向取 `−0.8 ≤ v ≤ 0.8`，在 16 × 17 个位置采样。设两个偏导数分别为 Sₛ 和 Sᵥ，窗口为 Ω。先统一各点切向的长度，避免纵向参数变化快的部位获得额外权重。
 
-法向分箱用球面面积元 `dΩ=d(n_z)·dφ` 保证面积一致，避免高纬度网格面积较小而改变统计口径。等面积分区思想可参见 [Leopardi（2006）](https://ftp.gwdg.de/pub/EMIS/journals/ETNA/vol.25.2006/pp309-327.dir/pp309-327.pdf)；本项目的上半球环带分区是自建实现，不是直接调用该论文的完整球面递归算法。
+```math
+dA=\lVert\mathbf S_s\times\mathbf S_v\rVert\,ds\,dv,
+\qquad
+\mathbf a=\iint_{\Omega}\frac{\mathbf S_s}{\lVert\mathbf S_s\rVert}\,dA
+```
 
-## 植物形态与生理依据
+```math
+\theta=\arccos\left(\operatorname{clip}\left(
+\mathbf t_{\mathrm{stem}}\cdot\frac{\mathbf a}{\lVert\mathbf a\rVert},-1,1\right)\right)
+```
 
-| 研究支持的事实 | 对当前选择的支持 | 不能据此推出什么 |
+角度换算为 0° 到 180°。0° 沿茎秆向上，90° 与局部茎秆垂直。以 `1-1-2` 第 1 片叶为例，中心线起点角为 51.48°，基部叶面角为 27.36°。复算评分时应取后者。
+
+### 为什么保留 15% 窗口
+
+窗口短时，叶基附近少量点的起伏就可能改变平均方向。窗口长时，叶身弯曲也会进入测量。对同一批 90 片叶固定曲面和茎秆中心线，只改变窗口长度，按植株和叶片编号逐一配对。
+
+| 窗口 | 角度中位数 | 与 15% 的逐叶绝对差中位数 | 与 15% 的 Spearman 秩相关 |
+|---:|---:|---:|---:|
+| 10% | 44.27° | 2.36° | 0.978 |
+| 12% | 44.85° | 1.42° | 0.992 |
+| 15% | 44.95° | 0.00° | 1.000 |
+| 20% | 44.90° | 1.72° | 0.989 |
+
+12% 和 20% 分别从短、长两个方向检验默认值。两组与 15% 的逐叶差中位数均小于 2°，排序也接近，因此保留 15%。如果要判断哪个窗口最接近人工量角，还需要同叶配对的人工角度。
+
+复算上表时，分别用 [extract_traits.py](../scripts/extract_traits.py) 的 `--basal-span-frac` 指定四个比例，每次写入独立目录。脚本内置的敏感性分析另比较 5%、10%、15%，以 **10%** 为参照。两组绝对差应分别解读。
+
+### 曲率和方向熵分别反映什么
+
+曲率描述局部弯曲。程序在纵向 2% 到 96%、横向 −0.9 到 0.9 的范围内取 101 × 31 的网格，减小边缘差分和叶尖收缩对导数的影响。令 E、F、G 为两个一阶偏导的内积系数，e、f、g 为三个二阶偏导在单位法向上的分量。平均曲率和高斯曲率分别为
+
+```math
+H_{\mathrm{mean}}=\frac{eG-2fF+gE}{2(EG-F^2)},
+\qquad K=\frac{eg-f^2}{EG-F^2}
+```
+
+Willmore 能量把平均曲率的平方对上述区域的面积积分，程序用二维梯形积分近似。相同面积下，局部急弯会使这个值增大。
+
+```math
+\mathcal W=\iint H_{\mathrm{mean}}^2\,dA
+```
+
+方向熵描述面积在不同方向上的分散程度。令 B 为方向分箱数，pᵢ 为第 i 个箱中的面积比例。程序按 [Shannon（1948）](https://people.math.harvard.edu/~ctm/home/text/others/shannon/entropy/entropy.pdf) 的熵除以最大可能值，跳过空箱。
+
+```math
+H_B=-\frac{\sum_{i:p_i>0}p_i\log p_i}{\log B}
+```
+
+- **俯仰熵**按纵向单位切向的 Z 分量取反正弦，得到相对水平面的俯仰角。默认在 60 × 17 网格上取横向中间 90%，分别算 6、12、24 箱。分类与评分取 `pitch_entropy_b12`。
+- **法向熵**将面元法向统一到上半球，统计 12、24、48 个方向区间的面积。球面等面积分区的几何背景见 [Leopardi（2006）](https://ftp.gwdg.de/pub/EMIS/journals/ETNA/vol.25.2006/pp309-327.dir/pp309-327.pdf)。
+
+一片整体斜上伸展的平直叶和一片近水平的平直叶都可能有很低的俯仰熵。结合茎叶角和远端高差，才能读出它们的方向差异。
+
+## 六、从投影到冠层几何
+
+### 同一方向为什么有两种面积
+
+对单位观察方向 d，把每个三角形的面积乘以其单位法向与 d 的点积绝对值再求和，得到面元投影面积。
+
+```math
+P_d=\sum_i A_i\,|\mathbf n_i\cdot\mathbf d|
+```
+
+当两块叶面沿这个方向重叠时，面元求和会计入两次。深度缓冲光栅化在每个像素只保留最靠前的面元，得到可见面积 V。单叶投影并集扣除了自身折叠造成的重复，整株可见面积还受到其他叶片遮挡。
+
+分类用的 **P** 取单叶顶视面元投影面积除以同株最大值。它比较一片叶在全株中的相对展开规模。`projection_ratio` 则以自身三维面积为分母，比较同一片叶在水平面上的投影与叶面面积。
+
+### 两套高度坐标
+
+| 应用 | 高度范围 | 算法 |
 |---|---|---|
-| 玉米叶片—叶鞘连接区的叶舌、叶耳及组织发育参与叶角形成；[Wang 等，2022](https://doi.org/10.1093/plphys/kiac308) | 在叶基附近测量方向，而不是用整片叶质心方向代替基部叶角 | 文献没有验证本项目的前 15% 平均窗口，也没有验证局部茎秆切向与文献所用角度完全等价 |
-| 玉米等禾本科叶片的宽度轮廓可由基部和远端分段模型描述；[Dornbusch 等，2011](https://doi.org/10.1093/aob/mcq181) | 用纵向叶宽函数提供可拟合的叶形参照，再接受扫描边缘约束 | 不能据完整叶的模型准确恢复所有遮挡叶尖；不能把本地先验参数称为品种通用常数 |
-| `drl1/drl2` 研究将中脉发育、叶片下垂及叶角变化联系起来；[Strable 等，2017](https://doi.org/10.1105/tpc.16.00477) | 中脉、叶角和叶片整体弯曲值得分别测量 | 下垂不等于衰老；该突变体研究也没有验证俯仰熵随下垂程度单调增加 |
-| 同株叶片可处于不同发育阶段，研究区分展开叶与心叶筒中发育的叶片；[Facette 等，2013](https://doi.org/10.1105/tpc.113.112227) | 用位置和大小辅助寻找顶部小叶候选，是有发育背景的建模假设 | 不能仅凭相对高度和投影面积确定叶龄、是否完全展开，更推不出 `0.15、0.5` 的阈值 |
+| 叶位 h | 茎秆采样点最低处至最高处 | 叶基距茎秆底端的高度除以茎秆高度，截到 0 至 1 |
+| 冠层包络 | 茎秆与所有叶面顶点共同覆盖的高度 | 等分 25 层，以各层中点代表该层 |
 
-因此，当前输出应称为**形态分类**。将某类进一步命名为幼叶、成熟叶或衰老叶，需要叶序、叶领/叶舌状态、展开程度或相应生理测量进行人工标注与独立检验。
+包络计算时，先按每个顶点的 Z 坐标插值得到同高度茎秆的水平位置，再求水平半径。每层至少有 5 个顶点才计算半径的第 95 百分位数。用高分位数可以减小个别远伸顶点对整层轮廓的影响。评分时用全株有效层中的最大半径归一化。
 
-## 参数来源与验证状态
+### 46 个方向怎样合成受光分项
 
-| 参数或决定 | 当前来源 | 已有证据及适用范围 |
+[Turtle Sky 实现](../src/maize_leaf/traits.py)按五个仰角带取样。下表给出代码中的分带，方位角在各带内均匀分布。冠层遥感的研究背景见 [den Dulk（1989）](https://doi.org/10.18174/201866)。
+
+| 仰角 | 90° | 66.42° | 47.87° | 28.57° | 9.23° |
+|---|---:|---:|---:|---:|---:|
+| 方向数 | 1 | 5 | 10 | 15 | 15 |
+| 起始方位角 | 0° | 0° | 18° | 0° | 12° |
+
+仰角为 β 的方向按标准阴天天空模型（SOC）赋权。记 0 为顶视方向，所有方向的权重之和为 1。
+
+```math
+a_d=\sin\beta_d\,\frac{1+2\sin\beta_d}{3},
+\qquad w_d=\frac{a_d}{\sum_j a_j}
+```
+
+先分别加权累加可见面积和面元投影面积，再求比得到非重叠率 N。斜视保持率 T 比较其余 45 个方向的加权平均可见面积与顶视可见面积。
+
+```math
+N=\frac{\sum_d w_d V_d}{\sum_d w_d P_d},
+\qquad T=\frac{\sum_{d\ne0}w_d V_d}{V_0\sum_{d\ne0}w_d}
+```
+
+两项分别截到 0 至 1 后等权平均，得到 `s_light`。例如 N 为 0.8、T 为 0.6 时，受光分项为 0.7。若旧表缺少 46 方向指标，评分程序回退到顶视加四个斜视方向。此时 N 用顶视并集除以顶视面元投影总和，T 用四个斜视可见面积的均值除以顶视可见面积。四个方向由天顶角 30°、60° 和方位角 0°、90° 组合得到。
+
+
+## 七、五因素怎样决定类别
+
+### 让五个特征在同一尺度上比较
+
+[分类模块](../src/maize_leaf/classification.py)使用茎叶角 θ、相对投影面积 P、12 箱俯仰熵 H、相对着生高度 h 和归一化远端高差 D。每列减去训练样本中位数，再除以四分位距。四分位距接近零时改用标准差，仍接近零时用 1。
+
+```math
+z_{ij}=\sqrt{w_j}\,\frac{x_{ij}-\operatorname{median}(x_j)}{\operatorname{IQR}(x_j)}
+```
+
+默认五个权重均为 1。乘以权重的平方根，使该列对平方欧氏距离的贡献恰好乘以权重。每次按株留一时，缩放参数和聚类中心都在训练株上重新估计。
+
+### 从最近原型到最终类别
+
+用 [K-means++](https://theory.stanford.edu/~sergei/papers/kMeansPP-soda.pdf) 初始化三个中心，默认随机种子为 42，重复初始化 50 次，每次最多迭代 500 轮。将中心按茎叶角从小到大命名为紧缩、舒展、下垂，到三个中心的距离依次记作 d₀、d₁、d₂。
+
+| 最近原型 | 还需满足的条件 | 满足时 | 未满足时 |
+|---|---|---|---|
+| 紧缩 | P ≤ 0.5，距同株最高叶基的相对高度差 ≤ 0.15，且 `d₀ / min(d₁, d₂) ≤ 2/3` | 紧缩 | 舒展 |
+| 舒展 | 无附加条件 | 舒展 | — |
+| 下垂 | `d₂ / d₁ ≤ 2/3` | 下垂 | 舒展 |
+
+例如最近的是下垂原型，距离为 0.6，到舒展原型的距离为 0.8。两者之比 0.75 超过 2/3，最终判为舒展。另一个字段 `distance_ratio_r` 统一比较最近与第二近距离，超过 0.80 时标记为边界样本。这片叶可以被改判，却不触发该标记。
+
+### 怎样判断茎叶角对分类的作用
+
+默认分类中，茎叶角既参与距离计算，也决定三个原型的命名。对整批 90 片叶拟合后，最终类别与人工标注有 65 片一致。25 处分歧里有 20 片是人工标为舒展、程序判为下垂。逐类计数见[首页的混淆矩阵](../README.md#哪些叶片最容易产生分歧)。
+
+对新植株的判断另用按株嵌套留一验证。外层每轮留一整株，内层在其余植株上选参。合并 14 轮外层预测后，分别计算三类 F1 再取等权平均。
+
+| 方案 | 输入 | Macro-F1 |
+|---|---|---:|
+| 默认聚类与形态规则 | 五因素 | 0.7005 |
+| 收缩线性判别分析（M3a） | 五因素 F1 | 0.7438 |
+| 同一收缩线性判别分析（M3a） | 去掉茎叶角的四因素 F3 | 0.8201 |
+
+后两行固定模型类型与验证流程，分别在各自特征集内选参。四因素方案在这批植株上更接近人工的整体叶姿判断。茎叶角还能回答另一个问题，即同一叶位的叶片是否沿参考方向伸出。下一节直接计算这一项。
+
+复算时分别查看[人工标注校准](../scripts/calibrate_pose_from_manual_labels.py)和[监督分类比较](../scripts/benchmark_supervised_pose_classifiers.py)。后者在 `model_comparison.csv` 中按 `M3a_shrinkage_lda_empirical` 和 `nested_lopo` 筛选，可比较 `F1_five_factor` 与 `F3_compact_4f`。
+
+## 八、从单叶符合度到整株指数
+
+### 叶位决定参考值
+
+[评分模块](../src/maize_leaf/ideotype.py)先根据叶基相对高度 h 确定四个参考值。把实测值 x 与参考值 t 的偏差除以尺度 σ，再换算为 0 至 1 的符合度。
+
+```math
+S_x=\exp\left[-\frac12\left(\frac{x-t_x(h)}{\sigma_x}\right)^2\right]
+```
+
+| 分项 | 随叶位变化的参考值 | 偏差尺度 σ |
+|---|---|---:|
+| 茎叶角 | `60° − 40° × h` | 25° |
+| 相对投影面积 | `0.30 + 0.55 × exp(−0.5 × ((h − 0.55) / 0.25)²)` | 0.35 |
+| 俯仰熵 | `0.75 − 0.30 × h` | 0.20 |
+| 归一化远端高差 | `0.05 + 0.65 × h` | 0.35 |
+
+以半高处的叶片为例，参考角为 40°。测得 40° 时角度项为 1，测得 15° 或 65° 时偏差都是一个尺度，角度项约为 0.607。相同的 25° 偏差会连续降低分值，没有跨过某个角度就突然失分的情况。
+
+四项等权平均后乘以 100 得到单叶分数。株内所有叶片的算术平均值为叶形指数。
+
+```math
+I_L=\frac{100}{n}\sum_{i=1}^{n}
+\frac{S_{\theta,i}+S_{P,i}+S_{H,i}+S_{D,i}}{4}
+```
+
+另有质量加权结果供对照。每片叶的权重为 `coverage_observed × exp(−scan_distance_p95 / τ)`，τ 默认取全批有限正误差的中位数。对照两种均值，可以检查观测覆盖较低或贴合误差较大的叶片对株均分的影响。
+
+### 株型指数考虑轮廓、受光与组成
+
+**轮廓。** 用各层中点高度 u 求参考半径，比较第六节得到的归一化包络与参考轮廓。峰值位于 0.46，恰好落在 25 层中的一个层中点。记有效层的平均绝对偏差为 MAE。
+
+```math
+R_{\mathrm{ref}}(u)=0.25+0.75\exp\left[-\frac12\left(\frac{u-0.46}{0.26}\right)^2\right]
+```
+
+```math
+S_{\mathrm{env}}=\exp(-\mathrm{MAE}/0.35)
+```
+
+**受光。** 取第六节的非重叠率与斜视保持率均值。重叠较少、从斜向观察时仍保持较大可见面积的冠层得分较高。
+
+**组成。** 按紧缩、舒展、下垂统计最终类别比例 p，与目标比例 q = (0.20, 0.60, 0.20) 比较。若某株的比例是 (0.10, 0.60, 0.30)，组成符合度就是 0.90。这个目标只在评分时使用，分类时允许某一类完全缺席。
+
+```math
+S_{\mathrm{comp}}=1-\frac12\sum_{k=1}^{3}|p_k-q_k|
+```
+
+三个分项等权组成株型指数，最后与叶形指数合并。
+
+```math
+I_A=\frac{100}{3}(S_{\mathrm{env}}+S_{\mathrm{light}}+S_{\mathrm{comp}}),
+\qquad I=\alpha I_A+(1-\alpha)I_L
+```
+
+默认 `α = 0.5`。因此茎叶角通过叶形分项获得综合分 **12.5% 的直接权重**。若茎叶角改变了叶姿类别，还会通过组成分项间接影响株型分。这个间接影响取决于类别是否改变、株内叶片数及原有比例。
+
+## 九、怎样理解参数的依据
+
+### 农学研究提供了哪些方向
+
+- [Facette 等（2013）](https://pmc.ncbi.nlm.nih.gov/articles/PMC3784581/)讨论玉米叶片不同发育阶段和组织分区。[Wang 等（2022）](https://doi.org/10.1093/plphys/kiac308)研究玉米叶角调控。测量时保留局部茎秆与叶基的方向关系，可以把叶基姿态与植株整体倾斜分开。
+- [Strable 等（2017）](https://doi.org/10.1105/tpc.16.00477)研究下垂叶相关基因与玉米株型。项目同时记录远端高差、下垂比例和曲率，便于区分从基部就较平展的叶片与伸出后再下弯的叶片。
+- [Tian 等（2024）](https://doi.org/10.1038/s41586-024-07669-6)描述上层较直立、中层较舒展、下层接近水平的分层冠层。项目用随叶位变化的参考曲线表达这一设计方向。具体的截距、斜率、偏差尺度和组成比例列在第八节，便于按育种目标调整。
+
+### 改参数时怎样验证
+
+| 要改的设置 | 保持哪些条件相同 | 重点检查 |
 |---|---|---|
-| 半径 `max(5δ,0.02D)`、块点数门槛 | 本地参数对照后选定 | [欧氏聚类标定](validation/euclidean_cluster_calibration_2026-11-25.json)及 2026-11-26 支撑域联合复验；14 株、90 叶内部比较 |
-| `K=8`、MAD 系数 `3.5` | 本地参数对照后选定 | [SOR 标定](validation/sor_calibration_2026-11-24.json)及 2026-11-26 支撑域联合复验；同批数据内部比较 |
-| 茎秆样条 `n_basis<=8, lam∈[0.1,1e5]`、L1 骨架 `D_rob` 与 `μ=0.15` | 2026-11-26 解析真值与留出标定升级 | [全流程再标定审计](validation/recalibration_upgrade_2026-11-26.json)；茎叶角最大抽样抖动降 7.6 倍，飞点半径膨胀降至 `1.0005×` |
-| 先验均值、32 段宽度、2%/98% 边界、`2.0δ` 收边余量 | 2026-11-26 90 叶 Pareto 标定微调（`2.5δ→2.0δ`） | [支撑范围检查](validation/classification_feedback_2026-11-25.json)与[再标定审计](validation/recalibration_upgrade_2026-11-26.json) |
-| TPS 代表点上限 `700`（完整保留 `40×12` 分箱）、4 候选池（移除默认 37 维 `joint`）、排序分数及门禁 | 2026-11-26 90 叶/28 叶 20% 空间留出标定升级 | [全流程再标定审计](validation/recalibration_upgrade_2026-11-26.json)；90 叶全通过，中位 P95 降 6.2%，去除 `joint.py` 20+ 手工权重 |
-| 基部 15% 窗口、熵 12 档、46 方向 Turtle Sky（SOC 加权）受光 | 窗口复验通过；受光替换为 den Dulk (1989) 文献标准无参方法 | 绕 Z 轴最大漂移由 `11.36%` 降至 `1.39%`（`ρ(0°,45°)=0.991`），`I_A` 中 `S_light` 方差贡献由负转正 |
-| 五因素无量纲化 `far_dz_norm = clip(Δz/L_obs, -1, 1)` | 2026-11-26 尺度不变性标定升级 | 坐标缩放 $2\times$ 分类翻转率由 `7.8%` 降至 `0.0%`，LOPO 折均 ARI 升至 `0.965`，蒙特卡洛扰动翻转率减半 |
-| 高度权重 `1.0`、无量纲远端高差权重 `1.0`、面积阈值 `0.5`、顶部跨度 `0.15`、距离比 `2/3` | 项目预设的形态判定规则 | 有权重与距离比敏感性分析；未据独立生理标签标定这些阈值 |
-| 株型符合度指数目标曲线（`I_A` / `I_L` / `I`，接入 46 向受光）、等权 `α=0.5` 与目标类别比例 `0.20/0.60/0.20` | 预注册智能冠层几何参考设置 | 完成单调性（PASS）、蒙特卡洛扰动（`ρ=0.978`）、剔除待查叶（`ρ=0.881`）、植株/叶级 Bootstrap（`ρ=0.842`, LOLO `1.000`）与 Dirichlet 敏感性（`ρ=0.978`）验证（[指数快照](validation/ideotype_index_2026-11-26.json)）；未做产量或外部生理标定 |
-| `k=3`、初始化 50 次、种子 42 | 三类任务定义与计算复现设置 | 算法文献支持求原型的方法；不支持三种天然生理状态的结论 |
-| 贴合告警 `max(6δ,0.15W)`、远离面积 5% 复查线 | 工程告警线 | 定位几何复查对象，不是置信区间或生物学合格线 |
+| 去噪半径、邻点数或 MAD 倍数 | 原始叶片、人工注入噪声与随机种子 | 有效点被删比例、噪声残留和重建误差 |
+| 叶缘支撑或补尖策略 | 同叶、同遮挡、同一套隐藏点 | 隐藏区距离、面积偏差及失败数，见[留出记录](validation/holdout_2026-11-25.json) |
+| 基部窗口或曲率裁边 | 同一曲面与茎秆中心线 | 逐叶差、排序、极端误差，见[验证手册](../src/maize_leaf/experiments/README.md) |
+| 分类特征、阈值或模型 | 同一批标注与按株划分 | 每类 F1、混淆矩阵和各株分歧 |
+| 参考曲线、分项权重或待复核叶处理 | 同一份表型与类别 | 名次变动、前三名保留数和分项来源，见[指数验证](validation/ideotype_index_2026-11-26.json) |
 
-内部留一株验证每次用其余植株重新拟合缩放器和中心，再预测留出植株。它检查对植株抽样的稳定性；与全量分类的一致性不是人工标签准确率。记录见[当前分类反馈](validation/classification_feedback_2026-11-25.json)，实现见 [`classification.py::lopo_validate`](../src/maize_leaf/classification.py)。
+在首页所列 14 株上，测量扰动、株内叶片重抽样、随机权重三组试验的综合排名 Spearman 相关系数中位数依次为 0.978、0.842、0.978。另行剔除 23 片待复核叶后，排名相关为 0.881，前三名保留 2 株。若目标是选择排名靠前的植株，优先检查候选株缺了哪些叶、哪些叶需要复核。
 
-**尚待独立验证的关键点：** 四指标组合是否优于其他组合、俯仰熵能增加多少人工分类一致性、各规则阈值能否跨品种和扫描条件使用。应另取独立植株，由人工标注叶片形态及发育状态，再评价混淆矩阵、各类召回率和测量误差；不能用同批数据的视觉观感替代这些证据。
-
-## 参考文献与原始来源
-
-以下链接核对到论文、作者机构或官方文档；文献证明相应原理，项目改动及参数由上文单独说明。
-
-1. Point Cloud Library. [Euclidean Cluster Extraction](https://pointclouds.org/documentation/tutorials/cluster_extraction.html)；[StatisticalOutlierRemoval](https://pointclouds.org/documentation/tutorials/statistical_outlier.html)。官方算法说明，访问日期 2026-11-25。
-2. NIST. [Median Absolute Deviation](https://www.itl.nist.gov/div898/software/dataplot/refman2/auxillar/mad.htm)。MAD 及正态尺度换算，访问日期 2026-11-25。
-3. Eilers PHC, Marx BD. 1996. *Flexible Smoothing with B-splines and Penalties*. [DOI](https://doi.org/10.1214/ss/1038425655)；[论文全文](https://sites.stat.washington.edu/courses/stat527/s13/readings/EilersMarx_StatSci_1996.pdf)。
-4. Huang H, et al. 2013. *L1-Medial Skeleton of Point Cloud*. [DOI](https://doi.org/10.1145/2461912.2461913)；[作者机构提供的论文](https://www.cs.sfu.ca/~haoz/pubs/huang_sig13_l1skel.pdf)。
-5. Wang W, Jüttler B, Zheng D, Liu Y. 2008. *Computation of Rotation Minimizing Frames*. [DOI](https://doi.org/10.1145/1330511.1330513)；[香港大学论文记录](https://hub.hku.hk/handle/10722/152386)。
-6. Duchon J. 1977. *Splines minimizing rotation-invariant semi-norms in Sobolev spaces*. [原始章节](https://doi.org/10.1007/BFb0086566)。
-7. Wahba G. 1985. *A Comparison of GCV and GML for Choosing the Smoothing Parameter in the Generalized Spline Smoothing Problem*. [DOI](https://doi.org/10.1214/aos/1176349743)。
-8. Dornbusch T, et al. 2011. *A comparative analysis of leaf shape of wheat, barley and maize using an empirical shape model*. [DOI](https://doi.org/10.1093/aob/mcq181)；[全文](https://pmc.ncbi.nlm.nih.gov/articles/PMC3077976/)。卷期年份为 2011，在线发表为 2010。
-9. Shannon CE. 1948. *A Mathematical Theory of Communication*. [论文全文](https://people.math.harvard.edu/~ctm/home/text/others/shannon/entropy/entropy.pdf)。
-10. Arthur D, Vassilvitskii S. 2007. *k-means++: The Advantages of Careful Seeding*. [作者提供的论文](https://theory.stanford.edu/~sergei/papers/kMeansPP-soda.pdf)。
-11. Wang X, et al. 2022. *Characterization of regulatory modules controlling leaf angle in maize*. [DOI](https://doi.org/10.1093/plphys/kiac308)；[全文](https://pmc.ncbi.nlm.nih.gov/articles/PMC9434308/)。
-12. Strable J, et al. 2017. *Maize YABBY Genes drooping leaf1 and drooping leaf2 Regulate Plant Architecture*. [DOI](https://doi.org/10.1105/tpc.16.00477)；[作者所在机构 USDA 的研究记录](https://www.ars.usda.gov/research/publications/publication/?seqNo115=333903)。
-13. Facette MR, et al. 2013. *Parallel Proteomic and Phosphoproteomic Analyses of Successive Stages of Maize Leaf Development*. [DOI](https://doi.org/10.1105/tpc.113.112227)；[全文](https://pmc.ncbi.nlm.nih.gov/articles/PMC3784581/)。
-14. Kass RE, Raftery AE. 1995. *Bayes Factors*. [DOI](https://doi.org/10.1080/01621459.1995.10476572)。
-15. Leopardi P. 2006. *A Partition of the Unit Sphere into Regions of Equal Area and Small Diameter*. [期刊论文全文](https://ftp.gwdg.de/pub/EMIS/journals/ETNA/vol.25.2006/pp309-327.dir/pp309-327.pdf).
-16. den Dulk JA. 1989. *The interpretation of remote sensing measurements over agricultural crops*. PhD Thesis, Wageningen Agricultural University（46 方向等立体角 Turtle Sky 半球划分与标准阴天 SOC 辐射加权，广泛用于 Caribu / GroIMP 玉米冠层截光模拟）.
+[参数调整记录](validation/recalibration_upgrade_2026-11-26.json)保留了当时的配置与对照结果。复算时把命令、输入范围、随机种子和新报告放在同一批次，先核对模型配置与叶片清单，再对比数值。
