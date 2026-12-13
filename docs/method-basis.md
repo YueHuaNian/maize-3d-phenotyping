@@ -33,7 +33,7 @@
 叶片可能被遮挡成几个断片，也可能混入与主体分离的小点簇。[欧氏聚类](https://pointclouds.org/documentation/tutorials/cluster_extraction.html)把给定距离内的点连边，再求图的连通分量。项目先精确去重，分别计算局部点间距和整片叶的空间尺度。
 
 ```math
-\delta = \operatorname{median}_{i}\min_{j\ne i}\lVert p_i-p_j\rVert
+\delta = \mathrm{median}_{i}\,\min_{j\ne i}\lVert p_i-p_j\rVert
 ```
 
 ```math
@@ -49,11 +49,11 @@ D_{\mathrm{rob}}=\lVert Q_{0.99}(\mathbf{p})-Q_{0.01}(\mathbf{p})\rVert,
 
 ```math
 d_i=\frac{1}{k}\sum_{j\in N_k(i)}\lVert p_i-p_j\rVert,\qquad
-m=\operatorname{median}(d_i)
+m=\mathrm{median}(d_i)
 ```
 
 ```math
-\sigma_{\mathrm{rob}}=1.4826\,\operatorname{median}|d_i-m|,
+\sigma_{\mathrm{rob}}=1.4826\,\mathrm{median}\,|d_i-m|,
 \qquad T=m+3.5\,\sigma_{\mathrm{rob}}
 ```
 
@@ -75,9 +75,9 @@ m=\operatorname{median}(d_i)
 平滑参数越大，控制点序列越接近线性变化。程序在给定范围内用广义交叉验证（GCV）选取平滑强度。下面的 MSE 是加权残差均方，edf 是平滑矩阵的迹，n 是节点数。
 
 ```math
-\operatorname{GCV}(\lambda)=
-\frac{\operatorname{MSE}(\lambda)}
-{\left(1-\operatorname{edf}(\lambda)/n\right)^2}
+\mathrm{GCV}(\lambda)=
+\frac{\mathrm{MSE}(\lambda)}
+{\left(1-\mathrm{edf}(\lambda)/n\right)^2}
 ```
 
 茎秆中心线最多使用 8 个基函数，平滑参数在 0.1 到 100000 之间搜索。重建中脉与延伸段时分别选择相应的参数范围。原理见 [Eilers 与 Marx（1996）](https://doi.org/10.1214/ss/1038425655)。
@@ -207,7 +207,7 @@ A_i=\tfrac12\lVert(\mathbf b-\mathbf a)\times(\mathbf c-\mathbf a)\rVert
 **远端点**的寻找过程分两步。先对每个叶面顶点求它到最近茎秆采样点的三维距离，再取这个距离最大的顶点。叶尖回弯时，远端点可能落在回弯之前。用远端点与叶基的有符号高差除以观测中心线长度，得到 `far_dz_norm`。
 
 ```math
-D=\operatorname{clip}\left(
+D=\mathrm{clip}\left(
 \frac{z_{\mathrm{far}}-z_{\mathrm{base}}}{\max(\ell_{\mathrm{obs}},10^{-6})},-1,1\right)
 ```
 
@@ -231,7 +231,7 @@ dA=\lVert\mathbf S_s\times\mathbf S_v\rVert\,ds\,dv,
 ```
 
 ```math
-\theta=\arccos\left(\operatorname{clip}\left(
+\theta=\arccos\left(\mathrm{clip}\left(
 \mathbf t_{\mathrm{stem}}\cdot\frac{\mathbf a}{\lVert\mathbf a\rVert},-1,1\right)\right)
 ```
 
@@ -334,7 +334,7 @@ N=\frac{\sum_d w_d V_d}{\sum_d w_d P_d},
 [分类模块](../src/maize_leaf/classification.py)使用茎叶角 θ、相对投影面积 P、12 箱俯仰熵 H、相对着生高度 h 和归一化远端高差 D。每列减去训练样本中位数，再除以四分位距。四分位距接近零时改用标准差，仍接近零时用 1。
 
 ```math
-z_{ij}=\sqrt{w_j}\,\frac{x_{ij}-\operatorname{median}(x_j)}{\operatorname{IQR}(x_j)}
+z_{ij}=\sqrt{w_j}\,\frac{x_{ij}-\mathrm{median}(x_j)}{\mathrm{IQR}(x_j)}
 ```
 
 默认五个权重均为 1。乘以权重的平方根，使该列对平方欧氏距离的贡献恰好乘以权重。每次按株留一时，缩放参数和聚类中心都在训练株上重新估计。
