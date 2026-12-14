@@ -21,8 +21,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+from shutil import copyfile
 import sys
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 import webbrowser
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,7 +92,7 @@ def load_classifications(csv_path):
             relative_height=_parse_float(row.get("relative_height", row.get("stem_rel_height", row.get("norm_base_height")))),
             **_float_fields(
                 row,
-                "stem_rel_height", "far_end_height_diff", "far_end_stem_dist",
+                "stem_rel_height", "far_end_height_diff", "far_dz_norm", "far_end_stem_dist",
                 "projected_area_element", "coverage_observed", "coverage_extrapolated",
             ),
             cluster_without_height=row.get("cluster_without_height", "").strip(),
@@ -147,7 +148,7 @@ def load_ideotype_indices(index_dir):
                 leaf_id=lid,
                 **_float_fields(
                     row,
-                    "leaf_index_il", "s_angle", "s_proj",
+                    "leaf_index_il", "theta_target_deg", "stem_leaf_angle_deg", "s_angle", "s_proj",
                     "s_entropy", "s_far_dz", "far_dz_norm",
                 ),
             )
@@ -175,15 +176,23 @@ def _leaf_hover_text(leaf_id, cls_rec, active_mode, leaf_index=None):
         value = cls_rec.get(name)
         return f"{value:.{digits}f}" if value is not None else "—"
     idx_line = ""
+    angle_line = ""
+    if leaf_index and leaf_index.get("theta_delta_deg") is not None:
+        angle_line = (f"<br>叶位参考角 {leaf_index['theta_target_deg']:.1f}°"
+                      f" · 偏差 {leaf_index['theta_delta_deg']:+.1f}°")
     if leaf_index and leaf_index.get("leaf_index_il") is not None:
+        def points(key):
+            value = leaf_index.get(key)
+            return f"{100 * value:.0f}" if value is not None else "—"
+
         idx_line = (
             f"<br><b>单叶符合度 I_L={leaf_index['leaf_index_il']:.1f}</b>"
-            f" (角 {100*(leaf_index.get('s_angle') or 0):.0f} / 投 {100*(leaf_index.get('s_proj') or 0):.0f}"
-            f" / 熵 {100*(leaf_index.get('s_entropy') or 0):.0f} / Δz {100*(leaf_index.get('s_far_dz') or 0):.0f})"
+            f" (角 {points('s_angle')} / 投 {points('s_proj')} / 熵 {points('s_entropy')} / Δz {points('s_far_dz')})"
         )
     return (
         f"<b>叶片 {leaf_id} · {cm['zh']} ({cm['en']})</b> [{mode_label}]"
         f"<br>茎叶角 θ={fmt('stem_leaf_angle_deg', 1)}° | 同株相对投影面积 P={fmt('rel_projected_area')} | 俯仰熵 H={fmt('pitch_entropy_b12')}"
+        f"{angle_line}"
         f"<br>相对着生高度 h={fmt('relative_height')} | 远端高差 Δz={fmt('far_end_height_diff')} | 观测覆盖率={fmt('coverage_observed')}"
         f"<br>边界比 r={fmt('distance_ratio_r')}"
         f"{idx_line}"
@@ -317,6 +326,13 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
         lid = item["leaf_id"]
         cls_rec = classifications.get((scene["plant"], lid))
         leaf_idx = leaf_indices.get((scene["plant"], lid))
+        if leaf_idx and leaf_idx.get("theta_target_deg") is not None:
+            angle = leaf_idx.get("stem_leaf_angle_deg")
+            if angle is None and cls_rec:
+                angle = cls_rec.get("stem_leaf_angle_deg")
+            if angle is not None:
+                leaf_idx = {**leaf_idx, "stem_leaf_angle_deg": angle,
+                            "theta_delta_deg": angle - leaf_idx["theta_target_deg"]}
         cls_key = cls_rec.get(cls_col, "") if (use_class and cls_rec) else (cls_rec.get("cluster_kmeans", "") if cls_rec else "")
         cm = _class_info(cls_key)
         is_ambig = bool(cls_rec and cls_rec.get("ambiguous_r080"))
@@ -567,6 +583,26 @@ def run_server(root, init_plant=None, init_leaf=None, port=8050, open_browser=Tr
         server.server_close()
 
 
+def _export_report_links(classification_csv, index_dir, out_dir):
+    """把可用的报告连同查看器导出，移动目录后链接仍然有效。"""
+    table = Path(classification_csv)
+    reports = [
+        (table.with_name("classification_analysis.html"), "分类与权重对照"),
+        (table, "逐叶分类表"),
+        (table.with_name("classification_report.json"), "分类参数与验证记录"),
+    ]
+    if index_dir is not None:
+        reports.append((Path(index_dir) / "index_analysis.html", "株型指数与验证报告"))
+    links = []
+    for source, label in reports:
+        if source.is_file():
+            target = out_dir / source.name
+            if source.resolve() != target.resolve():
+                copyfile(source, target)
+            links.append(f'<a href="{quote(source.name)}">{label}</a>')
+    return " · ".join(links)
+
+
 def export_classification_viewer(root, classification_csv, out_dir, default_color_by="kmeans",
                                  index_dir=DEFAULT_INDEX_DIR):
     """导出与在线查看器一致的离线 HTML 目录（index.html + 逐株页面，无需联网或本地服务）。"""
@@ -613,12 +649,12 @@ def export_classification_viewer(root, classification_csv, out_dir, default_colo
                              f'<td>{pidx["arch_index_ia"]:.1f}</td><td>{pidx["leaf_index_il"]:.1f}</td>')
             else:
                 idx_cells = '<td>—</td><td>—</td><td>—</td><td>—</td>'
-        index_rows.append(f'<tr><td><a href="plant_{escape(plant, quote=True)}.html">{escape(plant)}</a></td>'
+        index_rows.append(f'<tr><td><a href="plant_{quote(plant)}.html">{escape(plant)}</a></td>'
                           f'<td>{n}</td>{cells}<td>{info["n_ambiguous"]}</td>{idx_cells}</tr>')
     weight = metadata.get("primary_model", {}).get("height_weight", "未记录")
     far_weight = metadata.get("primary_model", {}).get("far_height_diff_weight", "未记录")
     idx_headers = '<th>排名</th><th>综合 I</th><th>构型 I_A</th><th>叶形 I_L</th>' if has_idx else ''
-    idx_link = ' · <a href="../../index_v2/index_analysis.html">查看株型符合度指数与四项验证报告</a>' if has_idx else ''
+    report_links = _export_report_links(classification_csv, index_dir if has_idx else None, out_dir)
     html = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>玉米叶片 · 五因素分类与株型符合度总览</title>
@@ -628,17 +664,15 @@ main{{max-width:1100px;margin:auto;padding:24px}}.card{{background:#fff;padding:
 table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;padding:11px;border-bottom:1px solid #e5ece7}}
 a{{color:#197452}}.chips{{display:flex;gap:20px;flex-wrap:wrap}}.table-scroll{{overflow:auto}}
 </style><header><h1>玉米叶片 · 五因素姿态分类与株型符合度</h1>
-<div>茎叶角 θ · 同株相对投影面积 P · 俯仰熵 H · 相对茎秆着生高度 h · 远端高差 Δz</div></header><main>
+<div>茎叶角 θ · 同株相对投影面积 P · 俯仰熵 H · 相对茎秆着生高度 h · 归一化远端高差 D</div></header><main>
 <div class="card chips"><b>{len(catalog)} 株 / {total} 片叶</b><span>紧缩 {counts['convergent']}</span>
 <span>舒展 {counts['expanded']}</span><span>下垂 {counts['drooping']}</span>
 <span>边界模糊 {ambiguous}</span></div>
 <div class="card"><b>点击植株打开交互视图</b><div class="table-scroll"><table>
 <tr><th>植株</th><th>叶片数</th><th>紧缩</th><th>舒展</th><th>下垂</th><th>边界</th>{idx_headers}</tr>
 {''.join(index_rows)}</table></div></div>
-<div class="card">高度权重：{weight}，远端高差权重：{far_weight}（标准化后）。<br>
-紧缩候选为顶部小型未充分展开叶；没有每株类别配额。高度分布仅用于描述；下垂不等于衰老；符合度指数衡量相对预设智能冠层参考的几何符合程度，不代表产量或叶龄。<br>
-<a href="../classification_analysis.html">查看交互式消融与高度权重对比</a> ·
-<a href="../leaf_classifications.csv">逐叶分类表</a> · <a href="../classification_report.json">参数与验证记录</a>{idx_link}
+<div class="card">标准化后，着生高度权重为 {escape(str(weight))}，归一化远端高差权重为 {escape(str(far_weight))}。<br>
+{report_links}
 </div></main></html>"""
     index = out_dir / "index.html"
     index.write_text(html, encoding="utf-8")

@@ -3,9 +3,9 @@
 功能说明：
     1. 读取只读表型目录 outputs/phenotypes_v2/（leaf_traits.csv、plant_traits.csv、plant_envelopes.csv）
        与阶段 3 分类结果 outputs/classification_v2/leaf_classifications.csv；
-    2. 计算 90 片单叶的五因素理想符合度 I_L（0-100，基于茎叶角 θ、相对投影面积 P、俯仰熵 H、
-       相对着生高度 h 条件目标与无量纲远端高差 Δz/L_obs）及 14 株整株构型符合度 I_A（25 层包络
-       S_env + 5 方向受光 S_light + 五因素三类比例结构 S_comp）与综合指数 I = 0.5 I_A + 0.5 I_L；
+    2. 按叶位评价茎叶角、相对投影面积、俯仰熵和归一化远端高差，得到叶形指数 I_L。
+       冠层包络、受光（优先 46 方向，兼容 5 方向）与叶姿组成构成株型指数 I_A。
+       综合指数 I = α I_A + (1 - α) I_L，默认 α = 0.5。
     3. 执行四项方法学验证：单调性检验、蒙特卡洛测量/遮挡扰动与待查叶剔除对照、植株级 Bootstrap
        与株内叶片重抽样/LOLO、权重/Dirichlet/目标组成/留一分项敏感性；
     4. 输出逐叶/逐株 CSV、完整溯源报告 index_report.json 与独立网页报告 index_analysis.html。
@@ -32,6 +32,7 @@ os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".cache" / "matplotlib"))
 import numpy as np
 import scipy
 
+from maize_leaf.classification import CLASS_NAMES
 from maize_leaf.io import read_csv, sha256_file, write_csv
 from maize_leaf.ideotype import (
     DEFAULT_ALPHA,
@@ -69,6 +70,16 @@ def load_joined_inputs(phenotypes_dir: Path, classification_csv: Path):
     envelopes = read_csv(envelopes_path)
     cls_rows = read_csv(classification_csv)
 
+    if not leaf_traits or not plant_traits:
+        raise ValueError("Leaf and plant trait tables must contain data")
+    plant_ids = {r["plant_id"] for r in plant_traits}
+    if len(plant_ids) != len(plant_traits):
+        raise ValueError("Duplicate plant_id in plant_traits.csv")
+    if {r["plant_id"] for r in envelopes} != plant_ids:
+        raise ValueError("Plant IDs in plant_envelopes.csv and plant_traits.csv do not match")
+    if {r["plant_id"] for r in leaf_traits} != plant_ids:
+        raise ValueError("Plant IDs in leaf_traits.csv and plant_traits.csv do not match")
+
     cls_map = {}
     for r in cls_rows:
         key = (str(r["plant_id"]).strip(), int(r["leaf_id"]))
@@ -77,13 +88,19 @@ def load_joined_inputs(phenotypes_dir: Path, classification_csv: Path):
         cls_map[key] = r
 
     joined_leaves = []
+    seen = set()
     for r in leaf_traits:
         key = (str(r["plant_id"]).strip(), int(r["leaf_id"]))
+        if key in seen:
+            raise ValueError(f"Duplicate leaf trait key: {key}")
+        seen.add(key)
         if key not in cls_map:
             raise ValueError(f"Missing classification record for leaf {key}")
         merged = dict(r)
         crec = cls_map[key]
         merged["cluster_kmeans"] = crec.get("cluster_kmeans", "").strip()
+        if merged["cluster_kmeans"] not in CLASS_NAMES:
+            raise ValueError(f"Unknown cluster_kmeans for leaf {key}: {merged['cluster_kmeans']!r}")
         merged["relative_height"] = crec.get("relative_height", r.get("stem_rel_height", r.get("norm_base_height")))
         joined_leaves.append(merged)
 
@@ -98,6 +115,8 @@ def load_joined_inputs(phenotypes_dir: Path, classification_csv: Path):
 
 def write_analysis_html(out_path: Path, plant_scores: list[dict], report: dict) -> None:
     """生成可直接离线打开的阶段 F 指数与四项验证汇总网页。"""
+    n_plants, n_leaves = report["n_plants"], report["n_leaves"]
+    alpha = report["parameters"]["alpha"]
     sorted_plants = sorted(plant_scores, key=lambda r: r["rank"])
     rows_html = []
     for r in sorted_plants:
@@ -130,34 +149,35 @@ body{{margin:0;background:#f4f7f5;color:#17352b;font:14px/1.6 system-ui,'Microso
 header{{background:#123f33;color:#fff;padding:20px 26px}}
 h1{{margin:0;font-size:22px}}h2{{font-size:16px;margin:0 0 10px}}
 main{{max-width:1180px;margin:auto;padding:22px}}
-.card{{background:#fff;border:1px solid #d9e4de;border-radius:12px;padding:18px;margin-bottom:18px}}
+.card{{background:#fff;border:1px solid #d9e4de;border-radius:12px;padding:18px;margin-bottom:18px;overflow-x:auto}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:14px}}
 .metric{{background:#f7faf8;border:1px solid #e1ebe5;border-radius:10px;padding:12px}}
 .metric b{{display:block;font-size:20px;color:#14523d}}
 table{{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}}
 th,td{{padding:9px 10px;border-bottom:1px solid #e5ece8;text-align:left}}
-th{{background:#f6faf7;font-size:13px}}
+th{{background:#f6faf7;font-size:13px;white-space:nowrap}}
+@media(max-width:650px){{main{{padding:12px}}header{{padding:16px}}h1{{font-size:18px}}.card{{padding:12px}}}}
 .note{{font-size:12px;color:#556b60}}
 </style></head><body>
 <header>
 <h1>玉米理想株型结构符合度指数（I_A / I_L / I）与四项方法学检验</h1>
-<div>五因素联动方案 · 14 株 / 90 片叶 · 固定等权主方案（α = {report['parameters']['alpha']:.2f}）</div>
+<div>五因素联动方案 · {n_plants} 株 / {n_leaves} 片叶 · 株型权重 α = {alpha:g}</div>
 </header>
 <main>
 <div class="grid">
 <div class="metric"><span>综合指数 I 中位数 (范围)</span><b>{report['summary']['composite_i_median']:.2f} ({report['summary']['composite_i_min']:.1f}–{report['summary']['composite_i_max']:.1f})</b></div>
 <div class="metric"><span>1. 单调性检验</span><b>{'全部通过' if mono['passed'] else '未通过'} ({mono['n_steps']} 步)</b></div>
-<div class="metric"><span>2. 扰动鲁棒性 (200 次)</span><b>ρ = {pert['monte_carlo']['spearman_i_median']:.3f} (min {pert['monte_carlo']['spearman_i_min']:.3f})</b></div>
+<div class="metric"><span>2. 扰动鲁棒性 ({pert['n_trials']} 次)</span><b>ρ = {pert['monte_carlo']['spearman_i_median']:.3f} (min {pert['monte_carlo']['spearman_i_min']:.3f})</b></div>
 <div class="metric"><span>3. 株内叶片 Bootstrap</span><b>ρ = {boot['within_plant_leaf_bootstrap']['spearman_i_median']:.3f} (LOLO min {boot['leave_one_leaf_out']['spearman_i_min']:.3f})</b></div>
 <div class="metric"><span>4. Dirichlet 权重扰动</span><b>ρ = {sens['dirichlet_random_weights']['spearman_i_median']:.3f} (min {sens['dirichlet_random_weights']['spearman_i_min']:.3f})</b></div>
 </div>
 <div class="card">
-<h2>14 株排名与分项符合度（0–100）</h2>
+<h2>{n_plants} 株排名与分项符合度（0–100）</h2>
 <table>
 <tr><th>排名</th><th>植株</th><th>叶数</th><th>综合 I</th><th>构型 I_A</th><th>叶形 I_L</th><th>包络</th><th>受光</th><th>类别比例</th><th>单叶四分项 (θ/P/H/Δz)</th><th>支撑待查叶</th></tr>
 {''.join(rows_html)}
 </table>
-<p class="note">注：I = 0.5 I_A + 0.5 I_L；单叶四分项基于相对着生高度 h 条件下的理想目标计算。本指数衡量相对预设智能冠层几何参考的符合程度，不代表产量、光合速率或发育期标定结论。</p>
+<p class="note">I = {alpha:g} I_A + {1 - alpha:g} I_L。每片叶按着生高度匹配参考值，表中依次列出茎叶角、相对投影面积、俯仰熵和归一化远端高差的株内平均符合度。</p>
 </div>
 <div class="card">
 <h2>主权重 α 敏感性扫描</h2>
@@ -167,12 +187,12 @@ th{{background:#f6faf7;font-size:13px}}
 </table>
 </div>
 <div class="card">
-<h2>稳健性对照与方法边界</h2>
+<h2>改变叶片权重与样本后，排名有多稳定？</h2>
 <ul>
-<li>面积加权 I_L 对照：Spearman ρ(I) = {pert['structural_comparisons']['aggregation_area']['spearman_i']:.3f}，最大分值差 {pert['structural_comparisons']['aggregation_area']['max_abs_diff_i']:.2f}；</li>
-<li>质量加权 I_L 对照：Spearman ρ(I) = {pert['structural_comparisons']['aggregation_quality']['spearman_i']:.3f}，最大分值差 {pert['structural_comparisons']['aggregation_quality']['max_abs_diff_i']:.2f}；</li>
-<li>剔除支撑复查叶（{pert['structural_comparisons']['exclude_support_review_leaves']['excluded_leaves']} 片）对照：Spearman ρ(I) = {pert['structural_comparisons']['exclude_support_review_leaves']['spearman_i']:.3f}，最大分值差 {pert['structural_comparisons']['exclude_support_review_leaves']['max_abs_diff_i']:.2f}；</li>
-<li>植株级 Bootstrap（独立单位 n=14，{boot['n_boot']} 次）：群体 I 均值 95% CI [{boot['plant_level_bootstrap']['mean_i_ci95'][0]:.2f}, {boot['plant_level_bootstrap']['mean_i_ci95'][1]:.2f}]，中位数 95% CI [{boot['plant_level_bootstrap']['median_i_ci95'][0]:.2f}, {boot['plant_level_bootstrap']['median_i_ci95'][1]:.2f}]。</li>
+<li>按面积加权后，综合排名的 Spearman ρ 为 {pert['structural_comparisons']['aggregation_area']['spearman_i']:.3f}，最大分值差为 {pert['structural_comparisons']['aggregation_area']['max_abs_diff_i']:.2f}。</li>
+<li>按质量加权后，综合排名的 Spearman ρ 为 {pert['structural_comparisons']['aggregation_quality']['spearman_i']:.3f}，最大分值差为 {pert['structural_comparisons']['aggregation_quality']['max_abs_diff_i']:.2f}。</li>
+<li>剔除 {pert['structural_comparisons']['exclude_support_review_leaves']['excluded_leaves']} 片待复核叶后，综合排名的 Spearman ρ 为 {pert['structural_comparisons']['exclude_support_review_leaves']['spearman_i']:.3f}，最大分值差为 {pert['structural_comparisons']['exclude_support_review_leaves']['max_abs_diff_i']:.2f}。</li>
+<li>以 {n_plants} 株为样本进行 {boot['n_boot']} 次植株级重抽样，综合指数均值的 95% 置信区间为 [{boot['plant_level_bootstrap']['mean_i_ci95'][0]:.2f}, {boot['plant_level_bootstrap']['mean_i_ci95'][1]:.2f}]，中位数的 95% 置信区间为 [{boot['plant_level_bootstrap']['median_i_ci95'][0]:.2f}, {boot['plant_level_bootstrap']['median_i_ci95'][1]:.2f}]。</li>
 </ul>
 </div>
 </main></body></html>"""
@@ -193,6 +213,8 @@ def main():
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--save-snapshot", type=Path, help="Optional validation snapshot JSON path (e.g. docs/validation/ideotype_index_2026-11-26.json)")
     args = p.parse_args()
+    if min(args.n_trials, args.n_boot, args.n_dirichlet) < 1:
+        p.error("--n-trials, --n-boot and --n-dirichlet must be positive")
 
     plant_rows, env_rows, leaf_rows, input_hashes = load_joined_inputs(args.phenotypes_dir, args.classification_csv)
 
@@ -306,11 +328,9 @@ def main():
             "sensitivity": sens,
         },
         "interpretation_boundaries": [
-            "Indices quantify geometric conformity to a pre-specified smart-canopy ideotype target, not calibrated yield or photosynthetic capacity.",
-            "All target profiles, tolerances, and equal weights are fixed development constants, not empirically fitted to the 14 plants.",
+            "Indices measure conformity to the height-dependent geometric targets and weights recorded in parameters.",
             "far_end_height_diff is normalized by observed_length (far_dz / L_obs) so I_L is invariant to global coordinate scaling.",
-            "14 plants are the independent sampling units; 90 leaves are nested within plants.",
-            "External ground truth (manual morphology/developmental labels and physical unit calibration) remains required for biological validation.",
+            f"Plant-level bootstrap uses {len(plant_scores)} plants with {len(leaf_scores)} leaves nested within them.",
         ],
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }

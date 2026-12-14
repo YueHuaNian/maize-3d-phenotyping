@@ -20,10 +20,10 @@
 
 ## 第一次运行
 
-在已激活的 Python 环境中安装依赖。表型积分使用 `numpy.trapezoid`，这里显式选择 NumPy 2.x。查看器交互测试另需 Node.js。
+在已激活的 Python 环境中安装依赖。依赖清单已包含 NumPy 2.x，表型积分使用其中的 `numpy.trapezoid`。查看器交互测试另需 Node.js。
 
 ```bash
-python -m pip install -r requirements.txt "numpy>=2,<3"
+python -m pip install -r requirements.txt
 python scripts/run_tests.py
 ```
 
@@ -49,7 +49,9 @@ python scripts/compute_index.py --phenotypes-dir outputs/run_a/traits --classifi
 python scripts/visualize.py --root outputs/run_a/models --classification-csv outputs/run_a/classes/leaf_classifications.csv --index-dir outputs/run_a/index --export-viewer outputs/run_a/viewer
 ```
 
-打开 `outputs/run_a/viewer/index.html`。分享离线结果时保留整个 `viewer/` 目录，首页、逐株页面和本地脚本需要一起移动。要启动本地网页服务，去掉最后一条命令的 `--export-viewer outputs/run_a/viewer`。默认端口为 8050，可用 `--port 8051` 更换，`--no-browser` 可抑制自动打开浏览器。
+打开 `outputs/run_a/viewer/index.html`。导出时会将逐叶分类表、已有的分类报告和指数网页复制到 `viewer/`。离线查看或分享时保留整个目录。旧版评分表缺少 `theta_target_deg` 时，散点图只绘制估计角。
+
+要启动本地网页服务，去掉最后一条命令的 `--export-viewer outputs/run_a/viewer`。默认端口为 8050，可用 `--port 8051` 更换，`--no-browser` 可抑制自动打开浏览器。
 
 ### 省略路径参数时
 
@@ -74,7 +76,7 @@ python scripts/visualize.py --root outputs/run_a/models --classification-csv out
 | 改变株型与叶形的配比 | `compute_index.py --alpha 0.5`，例如 `0.6` 表示株型占 60% | 评分和展示 |
 | 改变重复检验次数 | `--n-trials 200 --n-boot 500 --n-dirichlet 100 --seed 2026` | 重新生成指数报告与诊断图 |
 
-`--skip-sensitivity` 跳过表型窗口对照，保留主表型。`--skip-turtle46` 让受光评分使用五方向结果。`--no-entropy` 会缺少默认分类所需的有效俯仰熵，适合单独检查几何量。
+默认在读取每片叶时一并计算窗口对照。用 `--skip-sensitivity` 可跳过对照，保留主表型。用 `--skip-turtle46` 可让受光评分使用五方向结果。两项开关和光栅分辨率记录在 `traits_metadata.json` 中。`--no-entropy` 会缺少默认分类所需的有效俯仰熵，适合单独检查几何量。
 
 ### 从旧模型修正支撑域
 

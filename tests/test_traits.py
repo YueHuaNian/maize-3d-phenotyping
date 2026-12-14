@@ -2,7 +2,7 @@
 
 Analytical mathematical verification tests for V2.0 Stage D traits and normal entropy."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import numpy as np
 from scipy.interpolate import BSpline
 
@@ -15,6 +15,7 @@ from maize_leaf.entropy import (
 )
 from maize_leaf.geometry import fit_pspline_gcv
 from maize_leaf.traits import (
+    TraitWindowSamples,
     _basal_surface_tangent_from_grid,
     _fundamental_forms_from_grid,
     _smooth_arc_centerline,
@@ -148,6 +149,50 @@ class StageDMathTraitsTests(unittest.TestCase):
         s60 = direction_unit_vector(60.0, 0.0)
         vis_60, _, _ = rasterize_directional_exposure(v_top, faces[:2], fids[:2], s60, resolution=200)
         self.assertAlmostEqual(vis_60, 0.5, delta=0.015)
+
+    def test_zbuffer_ties_crossing_depths_and_batch_boundaries(self):
+        # 两片倾斜叶在 x=0.5 交叉。第三片与第一片完全重合，最后一面退化。
+        xy = np.array([[0., 0.], [1., 0.], [1., 1.], [0., 1.]])
+        verts = np.vstack((np.column_stack((xy, xy[:, 0])), np.column_stack((xy, 1 - xy[:, 0]))))
+        faces = [[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7], [0, 1, 2], [0, 2, 3], [0, 0, 0]]
+        ids = [7, 7, 2, 2, 1, 1, 4]
+        # 4 列像素中心避开交线，重合面检查同深度归属。
+        args = verts, faces, ids, (0, 0, 1)
+        expected = (1.0, {2: 0.5, 7: 0.5}, 0.25)
+        for batch in (7, 65536):
+            with self.subTest(batch=batch), patch("maize_leaf.traits._PIXEL_BATCH", batch):
+                self.assertEqual(rasterize_directional_exposure(*args, pixel_size=0.25), expected)
+                self.assertEqual(rasterize_directional_exposure(*args, resolution=4, per_leaf=False),
+                                 (1.0, {}, 0.25))
+
+    def test_zbuffer_empty_projection_and_invalid_size(self):
+        verts = [[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]]
+        args = verts, [[0, 1, 2]], [1], (0, 0, 1)
+        for track_owner in (True, False):
+            self.assertEqual(rasterize_directional_exposure(*args, resolution=8, per_leaf=track_owner),
+                             (0.0, {}, 0.25))
+        for kwargs in ({"resolution": 0}, {"pixel_size": np.nan}, {"pixel_size": -0.1}):
+            with self.assertRaises(ValueError):
+                rasterize_directional_exposure(*args, **kwargs)
+
+    def test_sensitivity_reuses_primary_windows_without_changing_reference(self):
+        with patch("maize_leaf.traits.surface_curvature_fundamental_forms") as curve, \
+             patch("maize_leaf.traits.basal_surface_stem_leaf_angle") as angle:
+            curve.side_effect = lambda m, margin_trim_frac: {
+                "mean_curvature_abs": margin_trim_frac, "willmore_bending_functional": 2 * margin_trim_frac,
+            }
+            angle.side_effect = lambda m, *s, basal_span_frac: {"stem_leaf_angle_deg": 100 * basal_span_frac}
+            for trim, span, calls in ((0.05, 0.15, 3), (0.08, 0.12, 4)):
+                windows = TraitWindowSamples()
+                curvature, basal = windows.measure(Mock(), (None, None, 1), trim, span)
+                self.assertEqual(curve.call_count, calls)
+                self.assertEqual(angle.call_count, calls)
+                self.assertEqual(curvature["mean_curvature_abs"], trim)
+                self.assertEqual(basal["stem_leaf_angle_deg"], 100 * span)
+                self.assertEqual(windows.angles, {0.05: [5.], 0.10: [10.], 0.15: [15.]})
+                self.assertEqual(windows.curvature[0.05]["willmore"], [0.10])
+                curve.reset_mock()
+                angle.reset_mock()
 
     def test_hemisphere_normal_entropy_bounds_and_sign_invariance(self):
         # 1. Flat horizontal surface with arbitrary +/- normal flips => entropy = 0.0

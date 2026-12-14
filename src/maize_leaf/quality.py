@@ -8,21 +8,26 @@ from scipy.spatial import cKDTree
 from .surface import surface_orientation_diagnostics, triangle_areas
 
 
-def surface_support_diagnostics(model, points, nu=90, nv=25):
+def _sample_mesh(model, nu, nv):
+    sv, faces = model.mesh_grid(nu, nv)
+    return sv, faces, model.evaluate(sv)
+
+
+def surface_support_diagnostics(model, points, nu=90, nv=25, *, grid=None):
     """按面积统计观测叶面到扫描点云的反向支撑距离。
 
     Area-weighted distance from the observed part of the blade to its scan."""
-    sv, faces = model.mesh_grid(nu, nv)
-    vertices = model.evaluate(sv)
+    sv, faces, vertices = _sample_mesh(model, nu, nv) if grid is None else grid
     areas = triangle_areas(vertices, faces)
     face_s = sv[faces, 0].mean(axis=1)
     observed = face_s <= model.length_obs
     centers = vertices[faces].mean(axis=1)
-    distances = cKDTree(points).query(centers[observed])[0]
+    tree = cKDTree(points)
+    all_distances = tree.query(centers)[0]
+    distances = all_distances[observed]
     weights = areas[observed]
-    spacing = float(np.median(cKDTree(points).query(points, k=2)[0][:, 1]))
+    spacing = float(np.median(tree.query(points, k=2)[0][:, 1]))
     threshold = max(5 * spacing, .1 * model.blade.w_max)
-    all_distances = cKDTree(points).query(centers)[0]
     return {"mean": float(np.average(distances, weights=weights)),
             "area": float(weights.sum()), "nu": nu, "nv": nv,
             "max_distance": float(np.max(all_distances)),
@@ -31,10 +36,14 @@ def surface_support_diagnostics(model, points, nu=90, nv=25):
             "observed_far_area_fraction": float(np.sum(weights[distances > threshold]) / np.sum(weights))}
 
 
-def mesh_diagnostics(model, nu=90, nv=25):
+def terminal_section_passed(model, apex_spread):
+    """按观测域截断的叶片允许开放，收尖模型按长度相关容差检查闭合。"""
+    return bool(model.open_tip or apex_spread < max(1e-8, model.length * 1e-7))
+
+
+def mesh_diagnostics(model, nu=90, nv=25, *, grid=None):
     """检查网格连通、边界、退化面及叶尖闭合。"""
-    sv, faces = model.mesh_grid(nu, nv)
-    vertices = model.evaluate(sv)
+    _, faces, vertices = _sample_mesh(model, nu, nv) if grid is None else grid
     edges = np.sort(np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
     edges, counts = np.unique(edges, axis=0, return_counts=True)
     graph = coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(len(vertices), len(vertices)))
@@ -67,7 +76,7 @@ def mesh_diagnostics(model, nu=90, nv=25):
               "seam_shrink_ratio": seam_ratio, "nu": nu, "nv": nv}
     result["passed"] = bool(result["finite_vertices"] and components == 1 and boundary_components == 1
                             and result["nonmanifold_edges"] == 0 and result["degenerate_faces"] == 0
-                            and (model.open_tip or apex_spread < max(1e-8, model.length * 1e-7)) and seam_ratio < 0.1)
+                            and terminal_section_passed(model, apex_spread) and seam_ratio < 0.1)
     return result
 
 
@@ -87,11 +96,18 @@ def scan_fit_diagnostics(model, points, nu=220, nv=61):
             "p95_alert_threshold": threshold, "passed": bool(p95 <= threshold), "nu": nu, "nv": nv}
 
 
-def audit_model(model, retained_points):
-    """汇总几何拓扑、曲面方向、扫描贴合及支撑域质量检查。"""
-    orientation = surface_orientation_diagnostics(model, 241, 61)
-    mesh = mesh_diagnostics(model)
-    fit = scan_fit_diagnostics(model, retained_points)
-    support = surface_support_diagnostics(model, retained_points)
+def assemble_audit(orientation, mesh, fit, support):
+    """汇总同一曲面的诊断结果，选模和独立复核共用同一通过条件。"""
     return {"orientation": orientation, "mesh": mesh, "fit": fit, "support": support,
             "passed": bool(orientation["reversed_fraction"] == 0.0 and mesh["passed"] and fit["passed"])}
+
+
+def audit_model(model, retained_points):
+    """从模型和保留点重新计算全部质量指标。"""
+    grid = _sample_mesh(model, 90, 25)
+    return assemble_audit(
+        surface_orientation_diagnostics(model, 241, 61),
+        mesh_diagnostics(model, grid=grid),
+        scan_fit_diagnostics(model, retained_points),
+        surface_support_diagnostics(model, retained_points, grid=grid),
+    )

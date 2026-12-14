@@ -10,6 +10,15 @@ from .surface import COLORS, REGIONS, ModelConfig, fit_leaf
 from .viz import ensure_plotly_js, export_index_html, export_leaf_html, export_plant_html, save_static_plot
 
 
+def _load_plant(name, txt, csv_path):
+    plant = load_pair(name, txt, csv_path)
+    if not np.any(plant.labels == 0):
+        raise ValueError(f"{name}: missing stem points (semantic=0)")
+    if not np.any(plant.labels > 0):
+        raise ValueError(f"{name}: missing leaf points (semantic>0)")
+    return plant
+
+
 def calibrate_dataset_prior(pairs):
     """从数据集完整叶尖样本标定共享叶形先验。
 
@@ -17,7 +26,7 @@ def calibrate_dataset_prior(pairs):
     intact_blades = []
     base_prior = MaizeShapePrior()
     for name, txt, csv_path in pairs:
-        plant = load_pair(name, txt, csv_path)
+        plant = _load_plant(name, txt, csv_path)
         stem, _ = fit_stem_centerline(plant.xyz[plant.labels == 0])
         for lid in sorted(int(x) for x in set(plant.labels) if x > 0):
             pts = plant.xyz[plant.labels == lid]
@@ -83,22 +92,27 @@ def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_p
     """发现输入并逐株重建，导出模型、质量报告与结果索引。"""
     cfg = cfg or ModelConfig()
     out = Path(output)
-    out.mkdir(parents=True, exist_ok=True)
-    ensure_plotly_js(out)
-
     all_pairs = discover(input_root)
+    pairs = [p for p in all_pairs if not plant_name or p[0] == plant_name]
+    if not pairs:
+        raise FileNotFoundError(f"No paired TXT/CSV for {plant_name or 'any plant'} under {input_root}")
+    if leaf_id is not None and leaf_id <= 0:
+        raise ValueError("Leaf IDs must be positive")
     if calibrate_prior and len(all_pairs) > 1:
         prior, n_cal = calibrate_dataset_prior(all_pairs)
     else:
         prior, n_cal = MaizeShapePrior(), 0
-    write_json(out / "species_prior.json", {"calibrated_from_intact_leaves": n_cal, **prior.__dict__})
-
-    pairs = [p for p in all_pairs if not plant_name or p[0] == plant_name]
     plants, all_traits = [], []
 
     for name, txt, csv_path in pairs:
-        plant = load_pair(name, txt, csv_path)
+        plant = _load_plant(name, txt, csv_path)
+        if leaf_id is not None and not np.any(plant.labels == leaf_id):
+            raise ValueError(f"{name}: no points for leaf {leaf_id}")
         leaf_ids = [leaf_id] if leaf_id is not None else sorted(int(x) for x in set(plant.labels) if x > 0)
+        if not plants:
+            out.mkdir(parents=True, exist_ok=True)
+            ensure_plotly_js(out)
+            write_json(out / "species_prior.json", {"calibrated_from_intact_leaves": n_cal, **prior.__dict__})
         folder = out / f"plant_{name}"
         folder.mkdir(parents=True, exist_ok=True)
 

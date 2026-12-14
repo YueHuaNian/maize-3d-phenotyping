@@ -33,6 +33,8 @@ python scripts/validate.py fit --input-root dataset --baseline outputs/maize_v2 
 
 这里的 `--output` 指向 **JSON 文件**。`--nu 220 --nv 61` 是默认的曲面采样网格。报告同时记录原始点和清洗后点的距离、质量检查、版本、输入与源码哈希。候选模型未全部通过检查时，脚本可在写出报告后返回退出码 2，先看 `summary` 和 `records`。
 
+读叶尖统计时，`open_terminal_cross_section` 计数因观测支撑不足而保留开放截面的叶片。`apex_closure_failed` 只计入应当收尖且末端离散距离达到或超过 `max(1e-8, 活动域长度 × 1e-7)` 的叶片，与建模时的网格质量判定一致。
+
 ### 用一片叶跑通配对试验
 
 下面三条命令依次生成基线、复用相同的隐藏区域测试叶尖策略、比较两次结果。将 `1-1-2` 换成实际植株编号。`--max-leaves 1` 取筛选后的第一片叶，并非指定叶号。

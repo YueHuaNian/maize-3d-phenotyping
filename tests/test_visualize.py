@@ -75,6 +75,7 @@ class ViewerTests(unittest.TestCase):
                        "leaf_index_il": 86.0, "s_envelope": 0.47, "s_light": 0.78, "s_composition": 1.0,
                        "mean_s_angle": 0.98, "mean_s_proj": 0.86, "mean_s_entropy": 0.71, "mean_s_far_dz": 0.90}}
         lidx = {("p1", 2): {"plant_id": "p1", "leaf_id": 2, "leaf_index_il": 88.5,
+                            "theta_target_deg": 28., "stem_leaf_angle_deg": 25.5,
                             "s_angle": 0.95, "s_proj": 0.85, "s_entropy": 0.82, "s_far_dz": 0.92}}
         payload = viewer.scene_to_plotly_payload(
             self.scene(), {("p1", 2): rec}, "kmeans", plant_indices=pidx, leaf_indices=lidx
@@ -83,8 +84,27 @@ class ViewerTests(unittest.TestCase):
         self.assertAlmostEqual(payload["info"]["leaves"][0]["ideotype"]["leaf_index_il"], 88.5)
         surface = next(t for t in payload["traces"] if t["group"] == "surface")
         self.assertIn("I_L=88.5", surface["hovertext"])
+        self.assertIn("偏差 -2.5°", surface["hovertext"])
+        self.assertEqual(payload["info"]["leaves"][0]["ideotype"]["theta_delta_deg"], -2.5)
+        self.assertNotIn("theta_delta_deg", lidx[("p1", 2)])
         json.dumps(payload, allow_nan=False)
         self.assertEqual(viewer.load_ideotype_indices(ROOT / ".cache/nonexistent_index_dir"), ({}, {}))
+
+    def test_offline_reports_are_local_and_optional(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "viewer"
+            out.mkdir()
+            table = root / "classes with spaces.csv"
+            table.write_text("plant_id,leaf_id\np1,1\n")
+            report = root / "index_analysis.html"
+            report.write_text("report")
+            links = viewer._export_report_links(table, root, out)
+            self.assertIn('href="classes%20with%20spaces.csv"', links)
+            self.assertIn('href="index_analysis.html"', links)
+            self.assertNotIn("classification_analysis.html", links)
+            self.assertEqual((out / table.name).read_bytes(), table.read_bytes())
+            self.assertEqual((out / report.name).read_bytes(), report.read_bytes())
 
 
 if __name__ == "__main__":

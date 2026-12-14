@@ -9,7 +9,8 @@ const html = fs.readFileSync(path.join(__dirname, '../src/maize_leaf/viewer.html
 const script = html.split('<script>')[1].split('</script>')[0];
 const leaves = ['convergent', 'expanded', 'drooping'].map((key, i) => ({
   leaf_id: i + 1, support_review_required:i===2,
-  ideotype: {leaf_index_il: 85 - 10 * i, s_angle: .9 - .1 * i, s_proj: .8, s_entropy: .75, s_far_dz: .85},
+  ideotype: {leaf_index_il: 85 - 10 * i, s_angle: .9 - .1 * i, s_proj: .8, s_entropy: .75, s_far_dz: .85,
+    ...(i===2?{}:{stem_leaf_angle_deg:20+25*i,theta_target_deg:24+12*i,theta_delta_deg:-4+13*i})},
   classification: {cluster_kmeans: key, cluster_kmeans_lopo_oof: key,
     relative_height: .9 - .3 * i, far_end_height_diff: .4 - .3 * i, stem_leaf_angle_deg: 20 + 25 * i,
     projection_ratio: .5, rel_projected_area: .3 + .3*i, pitch_entropy_b12: .7, coverage_observed: .8,
@@ -89,6 +90,11 @@ async function check(offline) {
   assert.match(elements.get('leafList').innerHTML, /相对高度/);
   assert.match(elements.get('leafList').innerHTML, /远端高差/);
   assert.match(elements.get('leafList').innerHTML, /符合度 I_L/);
+  const reference=plots.get('featurePlot').find(t=>t.name==='叶位参考角');
+  assert.deepEqual(Array.from(reference.x),[36,24]);
+  assert.deepEqual(Array.from(reference.customdata),[2,1]);
+  assert.equal(reference.marker.size,7);
+  assert.match(elements.get('featureNote').textContent,/参考角/);
 
   await vm.runInContext('state.leaf=2; render()', context);
   assert.equal(surfaces().length, 3); // 选叶保留整株背景和网格缓冲。
@@ -103,13 +109,21 @@ async function check(offline) {
   assert.match(elements.get('selectionInfo').innerHTML, /相对着生高度/);
   assert.match(elements.get('selectionInfo').innerHTML, /远端高差/);
   assert.match(elements.get('selectionInfo').innerHTML, /单叶符合度 I_L/);
+  assert.match(elements.get('angleSummary').innerHTML,/L2 估计角.*45\.0°.*参考角.*36\.0°.*偏差.*\+9\.0°.*角度得分.*80\.0/);
+  assert.equal(reference.marker.size,7);
   const marker=plots.get('plot').find(t=>t.name==='当前叶片');
   assert.deepEqual(Array.from(marker.x),[1]);
+  elements.get('featurePlot').handlers.plotly_click({points:[{customdata:reference.customdata[1]}]});
+  await vm.runInContext('render()',context);
+  assert.match(elements.get('angleSummary').innerHTML,/偏差.*-4\.0°/);
 
   elements.get('classFilter').value = 'drooping';
   await vm.runInContext('state.leaf=null; render()', context);
   assert.equal(surfaces()[0].meta.leaf_id, 3);
   assert.equal(surfaces().length, 1);
+  assert.ok(!plots.get('featurePlot').some(t=>t.name==='叶位参考角'));
+  await vm.runInContext('selectLeaf(3)',context);
+  assert.equal(elements.get('angleSummary').innerHTML,'');
 
   elements.get('resetFilters').onclick();
   await vm.runInContext('render()', context);

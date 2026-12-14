@@ -1,9 +1,14 @@
 """阶段 F 五因素联动理想株型符合度指数（I_A / I_L / I）与四项验证回归测试。"""
 import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import numpy as np
 
+from maize_leaf.io import write_csv
 from maize_leaf.ideotype import (
     DEFAULT_ALPHA,
     compute_leaf_ideotype_scores,
@@ -76,6 +81,24 @@ def _synthetic_dataset(n_plants=6):
 
 class StageFIdeotypeIndexTests(unittest.TestCase):
     """覆盖尺度不变性、精确峰值、单调性及四项方法学检验的单元测试。"""
+
+    def test_report_uses_actual_sample_sizes_and_cli_parameters(self):
+        plants, envelopes, leaves = _synthetic_dataset(n_plants=4)
+        script = Path(__file__).resolve().parents[1] / "scripts/compute_index.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_csv(root / "plant_traits.csv", plants)
+            write_csv(root / "plant_envelopes.csv", envelopes)
+            write_csv(root / "leaf_traits.csv", leaves)
+            write_csv(root / "classes.csv", leaves, ["plant_id", "leaf_id", "cluster_kmeans", "relative_height"],
+                      extrasaction="ignore")
+            subprocess.run([
+                sys.executable, "-B", script, "--phenotypes-dir", root, "--classification-csv", root / "classes.csv",
+                "--output", root / "index", "--alpha", "0.65", "--n-trials", "7", "--n-boot", "13", "--n-dirichlet", "11",
+            ], check=True, stdout=subprocess.DEVNULL)
+            html = (root / "index/index_analysis.html").read_text(encoding="utf-8")
+            for token in ("4 株 / 20 片叶", "4 株排名", "0.65 I_A + 0.35 I_L", "7 次", "13 次"):
+                self.assertIn(token, html)
 
     def test_ideal_leaf_and_plant_achieve_exact_100(self):
         """检查严格匹配目标的合成单叶与整株得分均为 100。"""

@@ -4,15 +4,15 @@ Mathematically grounded 3D leaf & plant geometric trait extraction (V2.0 Stage D
 
 Computes scale-consistent geometric phenotypes directly from frozen continuous leaf models
 (MaizeLeafModel .npz) and continuous cubic B-spline stem centerlines:
-  - Formal stem-leaf angle theta_i = arccos(clip(t_s . t_l, -1, 1)) via orthogonal curve
-    projection onto the stem spline and arc-length centerline tangent at s = 0 (Wu et al. 2019).
+  - Stem-leaf angle from the area-weighted basal surface tangent and local upward stem
+    tangent. The centerline endpoint angle is reported separately.
   - Dimensionless pose invariants: tip gain g_i = (z_tip - z_base) / L_i, droop ratio
     d_i = (z_max - z_tip) / L_i, straightness xi_i = ||p_tip - p_base|| / L_i.
   - Three distinct area/optical quantities:
       1) True surface area A_i = sum A_f
       2) Element horizontal projected area A_h^elem = sum |n_f . e_z| A_f and ratio rho_i = A_h^elem / A_i
       3) Exact barycentric Z-buffer union projected area A_union (single-leaf & whole-plant) and
-         5-direction geometric light-exposure proxy A_vis(s) (nadir + 4 oblique directions).
+         visible area along 46 sky directions and five reference directions.
   - Differential geometry curvature invariants (do Carmo):
       1) Dimensionless total absolute midrib curvature K_mid = integral_0^L kappa(s) ds
       2) First & second fundamental forms (E, F, G; e, f, g) on interior parametric grid
@@ -86,7 +86,9 @@ def compute_turtle_sky_46_exposure(vertices, faces, face_leaf_ids, resolution=16
     normals, areas = triangle_normals_and_areas(vertices, faces)
     tot_area = float(np.sum(areas))
     for i, d in enumerate(dirs):
-        vis[i], _, _ = rasterize_directional_exposure(vertices, faces, face_leaf_ids, d, resolution=resolution)
+        vis[i], _, _ = rasterize_directional_exposure(
+            vertices, faces, face_leaf_ids, d, resolution=resolution, per_leaf=False,
+        )
         proj[i] = _projected_area(normals, areas, d)
     vis_w = float(np.sum(w_soc * vis))
     proj_w = float(np.sum(w_soc * proj))
@@ -191,16 +193,12 @@ def midrib_pose_and_curvature(model, stem_curve, stem_bounds, stem_z_sign, n_sam
     m_obs = model.evaluate(np.column_stack([s_obs, np.zeros(n_samples)]))
     c_obs, _, len_obs = _smooth_arc_centerline(m_obs)
 
-    s_full = np.linspace(0.0, model.length, n_samples)
-    m_full = model.evaluate(np.column_stack([s_full, np.zeros(n_samples)]))
-    c_full, _, len_full = _smooth_arc_centerline(m_full)
-
     # 在叶基 M(0) 处定义茎叶角。
     p_base = m_obs[0]
     _, stem_foot, t_s = stem_tangent_at_point(stem_curve, stem_bounds, stem_z_sign, p_base)
     base_to_stem_dist = float(np.linalg.norm(p_base - stem_foot))
 
-    # 从基部 0–2% 平滑弧长中心线估计叶基切向。
+    # 从平滑弧长中心线起点估计中脉切向。
     if c_obs is not None:
         t_l = np.asarray(c_obs(0.0, nu=1), dtype=float)
     else:
@@ -234,8 +232,16 @@ def midrib_pose_and_curvature(model, stem_curve, stem_bounds, stem_z_sign, n_sam
             k_total, k_mean = 0.0, 0.0
         return float(tip_gain), float(droop_ratio), float(straightness), k_total, k_mean
 
-    g_obs, d_obs, _, k_mid_obs, _ = _pose_and_k(m_obs, c_obs, len_obs)
-    g_full, d_full, xi_full, k_mid_full, k_mean_full = _pose_and_k(m_full, c_full, len_full)
+    observed = _pose_and_k(m_obs, c_obs, len_obs)
+    g_obs, d_obs, _, k_mid_obs, _ = observed
+    if model.length == model.length_obs:
+        m_full, len_full, full = m_obs, len_obs, observed
+    else:
+        s_full = np.linspace(0.0, model.length, n_samples)
+        m_full = model.evaluate(np.column_stack([s_full, np.zeros(n_samples)]))
+        c_full, _, len_full = _smooth_arc_centerline(m_full)
+        full = _pose_and_k(m_full, c_full, len_full)
+    g_full, d_full, xi_full, k_mid_full, k_mean_full = full
 
     return {
         "base_xyz": p_base.tolist(),
@@ -431,7 +437,45 @@ def _ortho_basis_for_direction(s_dir):
     return u, v, s
 
 
-def rasterize_directional_exposure(vertices, faces, face_leaf_ids, s_dir, resolution=360, pixel_size=None):
+_PIXEL_BATCH = 65536
+
+
+def _covered_pixels(tri_u, tri_v, pixel_u, pixel_v, ix_min, ix_max, iy_min, iy_max):
+    """按面片顺序分批遍历包围盒，返回命中像素、面片编号和重心坐标。"""
+    a, b, c = tri_u.T
+    d, e, f = tri_v.T
+    du, dv = c - b, e - f
+    gu, gv = a - c, f - d
+    denom = dv * gu + du * (d - f)
+    valid = np.abs(denom) >= 1e-18
+    inv = np.divide(1.0, denom, out=np.zeros_like(denom), where=valid)
+
+    # 把各面片的像素矩形首尾相接。分批上限约束的是候选像素数，
+    # 即使单个三角形跨越整幅图，也无需分配完整的重心坐标网格。
+    width = np.maximum(0, ix_max - ix_min + 1)
+    counts = np.where(valid, width * np.maximum(0, iy_max - iy_min + 1), 0)
+    ends = np.cumsum(counts)
+    starts = ends - counts
+    total = int(counts.sum())
+    for start in range(0, total, _PIXEL_BATCH):
+        offsets = np.arange(start, min(start + _PIXEL_BATCH, total))
+        fi = np.searchsorted(ends, offsets, side="right")
+        iy, ix = np.divmod(offsets - starts[fi], width[fi])
+        ix += ix_min[fi]
+        iy += iy_min[fi]
+        x = pixel_u[ix] - c[fi]
+        y = pixel_v[iy] - f[fi]
+        w0 = (dv[fi] * x + du[fi] * y) * inv[fi]
+        w1 = (gv[fi] * x + gu[fi] * y) * inv[fi]
+        w2 = 1.0 - w0 - w1
+        inside = (w0 >= -1e-9) & (w1 >= -1e-9) & (w2 >= -1e-9)
+        if np.any(inside):
+            pixels = iy[inside] * len(pixel_u) + ix[inside]
+            yield pixels, fi[inside], w0[inside], w1[inside], w2[inside]
+
+
+def rasterize_directional_exposure(vertices, faces, face_leaf_ids, s_dir, resolution=360, pixel_size=None,
+                                   *, per_leaf=True):
     """用重心坐标和深度缓冲估计遮挡后的方向投影面积。
 
     Exact barycentric Z-buffer directional geometric light-exposure proxy A_vis(s).
@@ -439,7 +483,7 @@ def rasterize_directional_exposure(vertices, faces, face_leaf_ids, s_dir, resolu
     Projects all triangles orthographically onto the plane perpendicular to unit light direction s.
     Each covered pixel has projected area Delta^2 = |n . s| dA, retaining the front-most triangle
     (largest coordinate along +s, i.e., V(x, s) = 1). Returns total union visible area and per-leaf
-    visible area breakdown.
+    visible area breakdown. Set per_leaf=False to compute just the union and return an empty breakdown.
     """
     u_ax, v_ax, s_ax = _ortho_basis_for_direction(s_dir)
     verts = np.asarray(vertices, dtype=float)
@@ -448,15 +492,18 @@ def rasterize_directional_exposure(vertices, faces, face_leaf_ids, s_dir, resolu
 
     pu = verts @ u_ax
     pv = verts @ v_ax
-    pz = verts @ s_ax
 
     u_min, u_max = float(pu.min()), float(pu.max())
     v_min, v_max = float(pv.min()), float(pv.max())
     span = max(u_max - u_min, v_max - v_min, 1e-9)
     if pixel_size is None:
+        if not np.isfinite(resolution) or resolution <= 0:
+            raise ValueError("resolution must be positive and finite")
         pixel_size = span / float(resolution)
     else:
         pixel_size = float(pixel_size)
+        if not np.isfinite(pixel_size) or pixel_size <= 0:
+            raise ValueError("pixel_size must be positive and finite")
 
     # 四周各补一个像素，避免投影边界被裁切。
     u0 = u_min - pixel_size
@@ -464,12 +511,8 @@ def rasterize_directional_exposure(vertices, faces, face_leaf_ids, s_dir, resolu
     nx = max(2, int(np.ceil((u_max - u_min) / pixel_size)) + 3)
     ny = max(2, int(np.ceil((v_max - v_min) / pixel_size)) + 3)
 
-    zbuf = np.full((ny, nx), -np.inf, dtype=np.float64)
-    owner = np.full((ny, nx), -1, dtype=np.int32)
-
     tri_u = pu[faces]  # 数组形状为 (面片数 F, 3)。
     tri_v = pv[faces]
-    tri_z = pz[faces]
 
     # 计算像素包围盒，像素中心为 u0+(ix+0.5)*dx。
     ix_min = np.maximum(0, np.floor((tri_u.min(axis=1) - u0) / pixel_size - 0.5).astype(int))
@@ -477,52 +520,37 @@ def rasterize_directional_exposure(vertices, faces, face_leaf_ids, s_dir, resolu
     iy_min = np.maximum(0, np.floor((tri_v.min(axis=1) - v0) / pixel_size - 0.5).astype(int))
     iy_max = np.minimum(ny - 1, np.ceil((tri_v.max(axis=1) - v0) / pixel_size - 0.5).astype(int))
 
-    # 预计算用于重心坐标的二维边向量。
-    u0t, u1t, u2t = tri_u[:, 0], tri_u[:, 1], tri_u[:, 2]
-    v0t, v1t, v2t = tri_v[:, 0], tri_v[:, 1], tri_v[:, 2]
-    z0t, z1t, z2t = tri_z[:, 0], tri_z[:, 1], tri_z[:, 2]
-    denom = (v1t - v2t) * (u0t - u2t) + (u2t - u1t) * (v0t - v2t)
-
     pixel_u = u0 + (np.arange(nx) + 0.5) * pixel_size
     pixel_v = v0 + (np.arange(ny) + 0.5) * pixel_size
-
-    eps = -1e-9
-    for fi in range(len(faces)):
-        den = denom[fi]
-        if abs(den) < 1e-18:
-            continue
-        x0, x1 = ix_min[fi], ix_max[fi]
-        y0, y1 = iy_min[fi], iy_max[fi]
-        if x1 < x0 or y1 < y0:
-            continue
-        xs = pixel_u[x0 : x1 + 1][None, :]  # 横向广播网格形状为 (1, W)。
-        ys = pixel_v[y0 : y1 + 1][:, None]  # 纵向广播网格形状为 (H, 1)。
-
-        inv_den = 1.0 / den
-        w0 = ((v1t[fi] - v2t[fi]) * (xs - u2t[fi]) + (u2t[fi] - u1t[fi]) * (ys - v2t[fi])) * inv_den
-        w1 = ((v2t[fi] - v0t[fi]) * (xs - u2t[fi]) + (u0t[fi] - u2t[fi]) * (ys - v2t[fi])) * inv_den
-        w2 = 1.0 - w0 - w1
-
-        inside = (w0 >= eps) & (w1 >= eps) & (w2 >= eps)
-        if not np.any(inside):
-            continue
-        z_interp = w0 * z0t[fi] + w1 * z1t[fi] + w2 * z2t[fi]
-        sub_z = zbuf[y0 : y1 + 1, x0 : x1 + 1]
-        sub_o = owner[y0 : y1 + 1, x0 : x1 + 1]
-        closer = inside & (z_interp > sub_z)
-        if np.any(closer):
-            sub_z[closer] = z_interp[closer]
-            sub_o[closer] = f_ids[fi]
-
+    batches = _covered_pixels(tri_u, tri_v, pixel_u, pixel_v, ix_min, ix_max, iy_min, iy_max)
     px_area = pixel_size * pixel_size
+    # 只求面积并集时，各叶片前后顺序不影响结果。负编号仍按遮挡物处理。
+    if not per_leaf and np.all(f_ids >= 0):
+        covered = np.zeros(ny * nx, dtype=bool)
+        for pixels, *_ in batches:
+            covered[pixels] = True
+        return np.count_nonzero(covered) * px_area, {}, pixel_size
+
+    z0, z1, z2 = (verts @ s_ax)[faces].T
+    zbuf = np.full(ny * nx, -np.inf)
+    owner = np.full(ny * nx, -1, dtype=np.int32)
+    for pixels, fi, w0, w1, w2 in batches:
+        depth = w0 * z0[fi] + w1 * z1[fi] + w2 * z2[fi]
+        closer = depth > zbuf[pixels]
+        np.maximum.at(zbuf, pixels, depth)
+        # 同深度沿用先到的面片，包括跨批次和共享边上的像素。
+        wins = closer & (depth == zbuf[pixels])
+        unique, first = np.unique(pixels[wins], return_index=True)
+        owner[unique] = f_ids[fi[wins][first]]
+
     occ = owner >= 0
-    total_vis = float(np.sum(occ)) * px_area
-    per_leaf = {}
-    if np.any(occ):
+    total_vis = np.count_nonzero(occ) * px_area
+    breakdown = {}
+    if per_leaf and np.any(occ):
         u_ids, counts = np.unique(owner[occ], return_counts=True)
         for lid, cnt in zip(u_ids, counts):
-            per_leaf[int(lid)] = float(cnt) * px_area
-    return total_vis, per_leaf, pixel_size
+            breakdown[int(lid)] = float(cnt) * px_area
+    return total_vis, breakdown, pixel_size
 
 
 def element_projected_area(vertices, faces, s_dir=(0.0, 0.0, 1.0)):
@@ -589,19 +617,47 @@ def _combine_leaf_meshes(meshes):
     return np.vstack(vertices), np.vstack(faces), np.concatenate(ids)
 
 
+class TraitWindowSamples:
+    """在模型驻留内存时收集窗口对照值，只保留后续统计用的标量。"""
+
+    def __init__(self, trims=(0.025, 0.05, 0.10), spans=(0.05, 0.10, 0.15)):
+        self.curvature = {t: {"h_abs": [], "willmore": []} for t in trims}
+        self.angles = {s: [] for s in spans}
+
+    def measure(self, model, stem, margin_trim_frac, basal_span_frac):
+        """主窗口与对照窗口相同时，复用主表测量值。"""
+        curvature = surface_curvature_fundamental_forms(model, margin_trim_frac=margin_trim_frac)
+        basal = basal_surface_stem_leaf_angle(model, *stem, basal_span_frac=basal_span_frac)
+        for trim, values in self.curvature.items():
+            c = curvature if trim == margin_trim_frac else surface_curvature_fundamental_forms(
+                model, margin_trim_frac=trim,
+            )
+            values["h_abs"].append(c["mean_curvature_abs"])
+            values["willmore"].append(c["willmore_bending_functional"])
+        for span, values in self.angles.items():
+            b = basal if span == basal_span_frac else basal_surface_stem_leaf_angle(model, *stem, basal_span_frac=span)
+            values.append(b["stem_leaf_angle_deg"])
+        return curvature, basal
+
+
 def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_nv=31,
                              margin_trim_frac=0.05, basal_span_frac=0.15,
                              zbuf_resolution=360, envelope_bins=25,
-                             include_turtle46=True, turtle_resolution=160):
+                             include_turtle46=True, turtle_resolution=160, *, window_samples=None):
     """从单株冻结模型提取逐叶及整株几何表型。
 
     Extract all Stage D leaf-level and plant-level traits from one frozen plant output folder."""
     plant_dir = Path(plant_dir)
     plant_id = plant_dir.name.replace("plant_", "", 1)
 
-    stem_curve, stem_bounds, stem_z_sign, stem_sampled = load_stem_spline(plant_dir / "stem_centerline.json")
     leaves_dir = plant_dir / "leaves"
     model_paths = sorted(leaves_dir.glob("leaf_*_model.npz"))
+    if not model_paths:
+        raise FileNotFoundError(f"No leaf_*_model.npz files under {leaves_dir}")
+    stem_curve, stem_bounds, stem_z_sign, stem_sampled = load_stem_spline(plant_dir / "stem_centerline.json")
+    stem = (stem_curve, stem_bounds, stem_z_sign)
+    if window_samples is None:
+        window_samples = TraitWindowSamples(trims=(), spans=())
 
     leaf_records = []
     plant_meshes = []
@@ -620,11 +676,9 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         verts = model.evaluate(sv)
 
         # 第一组表型：姿态、基部叶面茎叶角、离茎最远端高度差与中脉曲率。
-        pose = midrib_pose_and_curvature(model, stem_curve, stem_bounds, stem_z_sign)
+        pose = midrib_pose_and_curvature(model, *stem)
         far_end = far_end_height_diff(verts, stem_sampled, pose["base_z"])
-        basal_ang = basal_surface_stem_leaf_angle(
-            model, stem_curve, stem_bounds, stem_z_sign, basal_span_frac=basal_span_frac
-        )
+        curv, basal_ang = window_samples.measure(model, stem, margin_trim_frac, basal_span_frac)
 
         # 第二组表型：曲面面积、面元水平投影与单叶投影并集。
         normals, areas = triangle_normals_and_areas(verts, faces)
@@ -633,14 +687,11 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         proj_ratio = proj_elem / max(surf_area, 1e-12)
         leaf_union_area, _, _ = rasterize_directional_exposure(
             verts, faces, np.full(len(faces), lid, dtype=np.int32),
-            (0.0, 0.0, 1.0), resolution=260,
+            (0.0, 0.0, 1.0), resolution=260, per_leaf=False,
         )
         self_overlap_ratio = max(0.0, 1.0 - leaf_union_area / max(proj_elem, 1e-12))
 
-        # 第三组表型：裁去侧缘后，以第一、第二基本形式积分曲面曲率。
-        curv = surface_curvature_fundamental_forms(model, margin_trim_frac=margin_trim_frac)
-
-        # 第四组表型：独立的面积加权方向信息熵。
+        # 第三组表型：独立的面积加权方向信息熵。
         # 主要指标为纵向俯仰角香农熵，分箱数 B=6、12、24。
         # 对照指标为三维等立体角半球法向熵，分箱数 B=12、24、48。
         if include_entropy:
@@ -743,7 +794,7 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
     for dname, zen, az in LIGHT_DIRECTIONS:
         s_vec = direction_unit_vector(zen, az)
         vis_tot, per_leaf, _ = rasterize_directional_exposure(
-            all_verts, all_faces, all_fids, s_vec, resolution=zbuf_resolution,
+            all_verts, all_faces, all_fids, s_vec, resolution=zbuf_resolution, per_leaf=(dname == "nadir"),
         )
         dir_totals[f"visible_area_{dname}"] = vis_tot
         if dname == "nadir":

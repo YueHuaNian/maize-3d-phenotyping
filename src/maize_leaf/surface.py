@@ -51,8 +51,11 @@ def tps_kernel(r):
     """计算二维薄板样条径向基核，零距离处连续取零。
 
     2D Thin-Plate Spline Green's function phi(r) = r^2 * log(r) (Duchon 1977)."""
-    r2 = r * r
-    return np.where(r > 1e-12, r2 * np.log(np.maximum(r, 1e-12)), 0.0)
+    # 距离矩阵可能包含数百万个元素，复用对数缓冲区，避免多份等大的临时数组。
+    out = np.zeros_like(r, dtype=float)
+    np.log(r, out=out, where=r > 1e-12)
+    out *= r * r
+    return out
 
 
 class ThinPlateSplineGCV:
@@ -109,11 +112,14 @@ class ThinPlateSplineGCV:
         edf = float(m - np.sum(lam_opt / (eigvals + lam_opt)))
         return cls(xy, w, a, lam_opt, edf)
 
-    def evaluate(self, xy_query):
-        """在二维参数坐标计算薄板样条预测高度。"""
+    def evaluate(self, xy_query, *, expand=None):
+        """在二维参数坐标计算高度，可按原查询顺序还原重复的核行。"""
         xy_query = np.atleast_2d(np.asarray(xy_query, dtype=float))
         K = tps_kernel(cdist(xy_query, self.xy))
         P = np.column_stack([np.ones(len(xy_query)), xy_query])
+        if expand is not None:
+            # 在乘法前还原，保留原矩阵尺寸和浮点累加顺序。
+            K, P = K[expand], P[expand]
         return K @ self.w + P @ self.a
 
 
@@ -130,18 +136,16 @@ def leaf_mesh_grid(length, nu, nv, close_tip=True):
     if close_tip:
         sv = np.vstack([sv, [[length, 0.0]]])
 
-    faces = []
-    for a in range(len(s_rows) - 1):
-        for b in range(nv - 1):
-            k = a * nv + b
-            faces.extend(((k, k + nv, k + 1), (k + 1, k + nv, k + nv + 1)))
+    # 保留先纵向、再横向、每格两片的面片顺序。
+    k = (np.arange(len(s_rows) - 1)[:, None] * nv + np.arange(nv - 1)).ravel()
+    faces = np.empty((2 * len(k) + (nv - 1 if close_tip else 0), 3), dtype=np.int32)
+    faces[:2 * len(k):2] = np.column_stack((k, k + nv, k + 1))
+    faces[1:2 * len(k):2] = np.column_stack((k + 1, k + nv, k + nv + 1))
     # 以扇形三角面将最后横截面收束到单个叶尖顶点。
-    tip_idx = (nu - 1) * nv
-    base_row = (nu - 2) * nv
     if close_tip:
-        for b in range(nv - 1):
-            faces.append((base_row + b, tip_idx, base_row + b + 1))
-    return sv, np.asarray(faces, dtype=np.int32)
+        base = (nu - 2) * nv + np.arange(nv - 1)
+        faces[2 * len(k):] = np.column_stack((base, np.full_like(base, len(sv) - 1), base + 1))
+    return sv, faces
 
 
 def triangle_areas(vertices, faces):
@@ -261,7 +265,13 @@ class MaizeLeafModel:
         if self.apex_taper:
             # 零宽叶尖必须是一个点，不能保留横向 TPS 高度曲线。
             # 保留中心高度，同时收束横向起伏。
-            q_center = self.tps.evaluate(np.column_stack([u_tps, np.zeros(len(v))]))
+            # 一个横截面上的所有顶点共享同一中心高度。
+            if np.any(v):
+                stations, indices = np.unique(u_tps, return_inverse=True)
+                center = np.column_stack([stations, np.zeros_like(stations)])
+                q_center = self.tps.evaluate(center, expand=indices)
+            else:
+                q_center = q
             transverse_taper = np.clip(w / max(0.1 * self.blade.w_max, 1e-12), 0.0, 1.0)
             transverse_taper = transverse_taper ** 2 * (3.0 - 2.0 * transverse_taper)
             q = q_center + transverse_taper * (q - q_center)
@@ -422,7 +432,7 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     if "clean" not in cache:
         cache["clean"] = clean_leaf_points(points, normals)
     if _geometry_mode is None and not _stable_geometry:
-        from .quality import audit_model, surface_support_diagnostics
+        from .quality import assemble_audit, mesh_diagnostics, scan_fit_diagnostics, surface_support_diagnostics
         # 在同一组保留扫描点上比较规则曲面；仅重试
         # 一条过度平滑中脉可能消除折叠却恶化贴合。
         retained, _ = cache["clean"]
@@ -435,13 +445,15 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
         for mode in candidate_modes:
             candidate = fit_leaf(points, stem, normals=normals, prior=prior, cfg=cfg,
                                  leaf_id=leaf_id, _geometry_mode=mode, _geometry_cache=cache)
-            sv, _ = candidate["model"].mesh_grid(220, 61)
-            distances = cKDTree(candidate["model"].evaluate(sv)).query(retained)[0]
-            median, p95 = np.quantile(distances, [0.5, 0.95])
-            candidate["traits"]["scan_distance_median"] = float(median)
-            candidate["traits"]["scan_distance_p95"] = float(p95)
-            candidate["traits"]["surface_support_mean"] = surface_support_diagnostics(
-                candidate["model"], retained)["mean"]
+            # 质量检查固定用 90 × 25 网格，自定义导出密度时另行采样。
+            grid = None
+            if (cfg.nu, cfg.nv) == (90, 25):
+                grid = candidate["sv"], candidate["faces"], candidate["vertices"]
+            fit = scan_fit_diagnostics(candidate["model"], retained)
+            support = surface_support_diagnostics(candidate["model"], retained, grid=grid)
+            candidate["traits"].update(scan_distance_median=fit["median"], scan_distance_p95=fit["p95"],
+                                       surface_support_mean=support["mean"])
+            candidate["audit_inputs"] = fit, support, grid
             candidates.append(candidate)
         valid = [r for r in candidates if r["traits"]["orientation_reversed_fraction"] == 0.0]
         if not valid:
@@ -453,7 +465,9 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
         best = ordered[0]
         rejected = []
         for candidate in ordered:
-            candidate["quality"] = audit_model(candidate["model"], retained)
+            fit, support, grid = candidate.pop("audit_inputs")
+            mesh = mesh_diagnostics(candidate["model"], grid=grid)
+            candidate["quality"] = assemble_audit(candidate.pop("orientation"), mesh, fit, support)
             if candidate["quality"]["passed"]:
                 best = candidate
                 break
@@ -466,7 +480,7 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
                                          "surface_support_mean")}
             for r in candidates
         ]
-        spacing = float(np.median(cKDTree(retained).query(retained, k=2)[0][:, 1]))
+        spacing = best["quality"]["fit"]["spacing"]
         if ((best["traits"]["scan_distance_p95"] > 3.0 * spacing or not best["quality"]["passed"])
                 and cfg.max_tps_points < cfg.refine_tps_points):
             refinement = {"initial_limit": cfg.max_tps_points, "refined_limit": cfg.refine_tps_points,
@@ -656,6 +670,7 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     )
     return dict(
         model=model,
+        orientation=orientation,
         vertices=vertices,
         faces=faces,
         regions=regions,

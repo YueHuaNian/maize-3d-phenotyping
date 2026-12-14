@@ -29,6 +29,9 @@ h2{font-size:14px;margin:0 0 8px}#featurePlot{height:250px;margin:-4px -6px}
 .idx-hero{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:8px;text-align:center}
 .idx-box{background:#f4f8f5;border:1px solid #dce5df;border-radius:8px;padding:6px 4px}
 .idx-box span{display:block;font-size:11px;color:#526b5e}.idx-box b{font-size:16px;color:#123f33;font-variant-numeric:tabular-nums}
+#angleSummary{position:sticky;top:0;z-index:2}
+.angles{display:grid;grid-template-columns:repeat(4,1fr);text-align:center;padding:8px 0;background:#edf6ef;border:1px solid #c6e0ce;border-radius:8px;margin-bottom:10px;font-size:12px}
+.angles b{display:block;color:#124d3b;font-size:14px;font-variant-numeric:tabular-nums}
 .empty{padding:18px;text-align:center;color:#738278}.toggle-row{display:flex;gap:10px;flex-wrap:wrap;font-size:12px}
 @media(max-width:900px){aside{width:330px}.toolbar{font-size:12px}.main{min-height:500px}}
 @media(max-width:650px){body{height:auto;min-height:100vh}.main{display:block}#plot{height:62vh;min-height:380px}aside{width:100%;border-left:0}header{padding:10px}h1{font-size:16px}.toolbar{padding:8px}#featurePlot{height:230px}}
@@ -37,8 +40,8 @@ h2{font-size:14px;margin:0 0 8px}#featurePlot{height:250px;margin:-4px -6px}
 <body>
 <!-- 工具栏、三维场景与五因素详情共用同一选叶状态。 -->
 <header>
-<div><h1>玉米叶片 · 五因素姿态分类</h1><small>茎叶角 θ · 相对投影面积 P · 俯仰熵 H · 相对着生高度 h · 远端高差 Δz</small></div>
-<span class="spacer"></span><a id="overviewLink" hidden href="index.html">返回14株总览</a>
+<div><h1>玉米叶片 · 五因素姿态分类</h1><small>茎叶角 θ · 相对投影面积 P · 俯仰熵 H · 相对着生高度 h · 归一化远端高差 D</small></div>
+<span class="spacer"></span><a id="overviewLink" hidden href="index.html">返回植株总览</a>
 </header>
 <div class="toolbar">
 <button id="prevPlant" aria-label="上一株">‹</button>
@@ -65,10 +68,11 @@ h2{font-size:14px;margin:0 0 8px}#featurePlot{height:250px;margin:-4px -6px}
 <div id="plot" aria-label="植株三维视图"></div>
 <aside>
 <p id="status" class="status" role="status">正在加载…</p>
+<div id="angleSummary" aria-live="polite"></div>
 <div class="card"><div class="legend"><span><i class="dot" style="background:#1f77b4"></i>紧缩</span><span><i class="dot" style="background:#1b9e77"></i>舒展</span><span><i class="dot" style="background:#d95f02"></i>下垂</span></div><div id="summary"></div><p class="note" id="modelNote"></p></div>
-<div class="card" id="indexCard" hidden><h2>株型符合度指数（整株）</h2><div id="plantIndexInfo"></div><p class="note">基于预设智能冠层几何参考（等权主方案）；仅衡量形态符合度，不代表产量或叶龄。</p></div>
-<div class="card"><h2>五因素详情</h2><div id="selectionInfo" class="note">点击曲面、叶片卡片或下方散点选叶。</div></div>
-<div class="card"><h2>茎叶角与着生高度</h2><div id="featurePlot"></div><p class="note">颜色对应类别；点选可联动三维视图。高度已参与聚类，此图用于查看分布。</p></div>
+<div class="card" id="indexCard" hidden><h2>株型符合度指数（整株）</h2><div id="plantIndexInfo"></div></div>
+<div class="card"><h2>茎叶角与着生高度</h2><div id="featurePlot"></div><p class="note" id="featureNote"></p></div>
+<div class="card"><h2>五因素详情</h2><div id="selectionInfo" class="note">点击曲面、叶片卡片或散点选叶。</div></div>
 <h2>叶片 · 按着生高度从上到下</h2><div id="leafList"></div>
 </aside>
 </div>
@@ -90,6 +94,15 @@ let state={plant:null,leaf:null,colorBy:'kmeans'}, plotBound=false, featureBound
 function allLeaves(){return payload?.info.leaves || [];}
 // 读取单叶分类字段，允许未分类场景继续显示。
 function record(l){return l.classification || {};}
+function angleSummary(idx,leafId){
+ if(!Number.isFinite(idx?.theta_delta_deg))return '';
+ const delta=Number(idx.theta_delta_deg.toFixed(1));
+ const score=idx.s_angle==null?'—':fmt(100*idx.s_angle,1);
+ return '<div class="angles"><span>L'+esc(leafId)+' 估计角<b>'+fmt(idx.stem_leaf_angle_deg,1)+'°</b></span>'
+   +'<span>参考角<b>'+fmt(idx.theta_target_deg,1)+'°</b></span>'
+   +'<span>偏差<b>'+(delta>0?'+':'')+fmt(delta,1)+'°</b></span>'
+   +'<span>角度得分<b>'+score+'</b></span></div>';
+}
 // 按姿态类别筛选叶片。
 function passes(l){
  const cf=el('classFilter').value;
@@ -237,7 +250,8 @@ function renderSidebar(visible){
  el('summary').innerHTML='<div class="counts">'+Object.entries(counts).map(([k,n])=>'<span style="color:'+ci(k).color+'">'+ci(k).zh+' '+n+'</span>').join('')+'</div>';
  const weight=meta.primary_model?.height_weight;
  const farWeight=meta.primary_model?.far_height_diff_weight;
- el('modelNote').textContent='紧缩候选限于顶部小型叶；各株可缺少某些类别。默认显示观测支撑面；勾选“显示插值/外推面”查看完整估计域。高度权重 '+fmt(weight,2)+(farWeight==null?'':'，远端高差权重 '+fmt(farWeight,2))+'。';
+ el('modelNote').textContent='默认显示有观测支撑的叶面。勾选“显示插值/外推面”查看完整估计域。'
+  +(weight==null?'':'高度权重 '+fmt(weight,2)+(farWeight==null?'':'，归一化远端高差权重 '+fmt(farWeight,2))+'。');
  const pidx=payload?.info?.plant_index;
  if(el('indexCard')){
   el('indexCard').hidden=!pidx;
@@ -256,20 +270,22 @@ function renderSidebar(visible){
  }
  el('status').textContent='植株 '+state.plant+' · 显示 '+visible.length+' / '+leaves.length+' 片叶 · 拖动旋转，滚轮缩放';
  const selected=leaves.find(l=>l.leaf_id===state.leaf), r=selected?record(selected):null, lidx=selected?selected.ideotype:null;
+ el('angleSummary').innerHTML=angleSummary(lidx,state.leaf);
  const selRows=r?[
   ['叶片 / 类别','L'+selected.leaf_id+' · '+ci(r.cluster_kmeans).zh],
   ...(lidx?[
    ['单叶符合度 I_L',fmt(lidx.leaf_index_il,1)+' / 100'],
    ['单叶分项 (角/投/熵/Δz)',[lidx.s_angle,lidx.s_proj,lidx.s_entropy,lidx.s_far_dz].map(v=>fmt(v==null?null:100*v,0)).join(' / ')]
   ]:[]),
-  ['茎叶角 θ',fmt(r.stem_leaf_angle_deg,1)+'°'],['相对投影面积 P',fmt(r.rel_projected_area,3)],
+  ['茎叶角 θ',fmt(r.stem_leaf_angle_deg,1)+'°'],
+  ['相对投影面积 P',fmt(r.rel_projected_area,3)],
   ['俯仰熵 H（12分箱）',fmt(r.pitch_entropy_b12,3)],['相对着生高度 h',fmt(r.relative_height,3)],
-  ['远端高差 Δz',fmt(r.far_end_height_diff,3)],
+  ['归一化远端高差 D',fmt(r.far_dz_norm??lidx?.far_dz_norm,3)],['远端高差 Δz',fmt(r.far_end_height_diff,3)],
   ['水平投影面积',fmt(r.projected_area_element,4)],['观测面积占比',fmt(r.coverage_observed == null ? null : 100*r.coverage_observed,1)+'%'],
   ['外推面积占比',fmt(r.coverage_extrapolated == null ? null : 100*r.coverage_extrapolated,1)+'%'],['原始簇距离比 r',fmt(r.distance_ratio_r,3)],
-  ['不含高度的原始聚类',ci(r.cluster_without_height).zh],['重建支撑复查',selected.support_review_required?'仍需人工核验':'未触发支撑告警'],['远离点云面积占比',fmt(selected.support_far_area_fraction==null?null:100*selected.support_far_area_fraction,1)+'%']
+  ['角度、投影与熵三因素聚类',ci(r.cluster_without_height).zh],['重建支撑复查',selected.support_review_required?'需复核':'未触发支撑告警'],['远离点云面积占比',fmt(selected.support_far_area_fraction==null?null:100*selected.support_far_area_fraction,1)+'%']
  ]:null;
- el('selectionInfo').innerHTML=selRows?'<div class="kv">'+selRows.map(([k,v])=>'<span>'+k+'</span><b>'+esc(v)+'</b>').join('')+'</div>':'点击曲面、叶片卡片或散点查看五因素；默认保留整株，勾选“仅看选中叶”可隔离检查。';
+ el('selectionInfo').innerHTML=selRows?'<div class="kv">'+selRows.map(([k,v])=>'<span>'+k+'</span><b>'+esc(v)+'</b>').join('')+'</div>':'点击曲面、叶片卡片或散点查看五因素。勾选“仅看选中叶”可单独检查。';
  const sorted=[...leaves].filter(passes).sort((a,b)=>(record(b).relative_height??-1)-(record(a).relative_height??-1));
  el('leafList').innerHTML=sorted.length?sorted.map(l=>{
   const r=record(l), c=ci(r.cluster_kmeans), selected=l.leaf_id===state.leaf, li=l.ideotype;
@@ -295,8 +311,21 @@ async function renderFeatures(){
    hovertemplate:'%{text}<br>θ=%{x:.1f}° · h=%{y:.3f}<extra>%{fullData.name}</extra>',
    marker:{color:c.color,size:9,line:{color:'#fff',width:1}}
   }));
-  await Plotly.react('featurePlot',features,{margin:{l:40,r:12,t:10,b:40},paper_bgcolor:'#fff',plot_bgcolor:'#fff',showlegend:false,
-   xaxis:{title:'茎叶角 θ (°)',gridcolor:'#edf1ee'},yaxis:{title:'相对高度 h',range:[-.03,1.03],gridcolor:'#edf1ee'}
+  // 只显示评分表中已有的参考值，不在前端复制评分公式。
+  const targets=featureGroups.flatMap(g=>g.leaves)
+   .filter(l=>Number.isFinite(l.ideotype?.theta_target_deg)&&Number.isFinite(record(l).relative_height))
+   .sort((a,b)=>record(a).relative_height-record(b).relative_height);
+  if(targets.length)features.push({
+   type:'scatter',mode:'lines+markers',name:'叶位参考角',
+   x:targets.map(l=>l.ideotype.theta_target_deg), y:targets.map(l=>record(l).relative_height),
+   customdata:targets.map(l=>l.leaf_id),text:targets.map(l=>'L'+l.leaf_id),
+   hovertemplate:'%{text} · 参考角 %{x:.1f}°<br>h=%{y:.3f}<extra></extra>',
+   line:{color:'#61776b',width:1.4,dash:'dot'},marker:{symbol:'diamond-open',color:'#415d51',size:7}
+  });
+  el('featureNote').textContent=targets.length?'彩点为估计角，空心菱形为同一叶位的参考角。偏差等于估计角减去参考角。点击任一点定位叶片。':'颜色对应叶姿类别，点击散点定位叶片。';
+  await Plotly.react('featurePlot',features,{margin:{l:50,r:12,t:10,b:44},paper_bgcolor:'#fff',plot_bgcolor:'#fff',showlegend:false,
+   xaxis:{title:{text:'茎叶角 θ (°)',standoff:6},gridcolor:'#edf1ee'},
+   yaxis:{title:{text:'相对高度 h',standoff:6},range:[-.03,1.03],gridcolor:'#edf1ee'}
   },{responsive:true,displaylogo:false,displayModeBar:false});
   featureKey=key;
   if(!featureBound){
@@ -304,7 +333,8 @@ async function renderFeatures(){
    featureBound=true;
   }
  }
- await Plotly.restyle('featurePlot',{'marker.size':featureGroups.map(g=>g.leaves.map(l=>l.leaf_id===state.leaf?14:9))});
+ await Plotly.restyle('featurePlot',{'marker.size':featureGroups.map(g=>g.leaves.map(l=>l.leaf_id===state.leaf?14:9))},
+                      featureGroups.map((_,i)=>i));
  }finally{updatingFeature=false;}
 }
 // 工具栏事件统一写入状态，再进入可合并的渲染队列。

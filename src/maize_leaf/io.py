@@ -47,23 +47,54 @@ class Plant:
 def discover(root):
     """按输入目录约定配对发现点云 TXT 与语义标签 CSV。"""
     root = Path(root)
-    txts = {}
+    txts, csvs = {}, {}
     for p in sorted(root.rglob("*.txt")):
         with p.open(encoding="utf-8-sig") as f:
             if f.readline().strip().startswith("//X Y Z"):
-                txts[p.stem] = p
-    csvs = {p.stem: p for p in sorted(root.rglob("*.csv"))}
-    return [(n, txts[n], csvs[n]) for n in sorted(set(txts) & set(csvs))]
+                txts.setdefault(p.stem, []).append(p)
+    for p in sorted(root.rglob("*.csv")):
+        csvs.setdefault(p.stem, []).append(p)
+    pairs = []
+    for name in sorted(txts.keys() & csvs.keys()):
+        if len(txts[name]) != 1 or len(csvs[name]) != 1:
+            paths = ", ".join(map(str, txts[name] + csvs[name]))
+            raise ValueError(f"Ambiguous input pair for {name}: {paths}")
+        pairs.append((name, txts[name][0], csvs[name][0]))
+    return pairs
+
+
+def _read_coordinates_and_labels(path):
+    """按列名读取四个数值列，允许其他列以及不同的列顺序。"""
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        header = [h.strip() for h in next(csv.reader(stream), [])]
+        required = ("X", "Y", "Z", "semantic")
+        if any(header.count(k) != 1 for k in required):
+            raise ValueError(f"{path}: expected one column each for X, Y, Z, semantic")
+        cols = [header.index(k) for k in required]
+        data = np.loadtxt(stream, delimiter=",", usecols=cols, ndmin=2, quotechar='"')
+    labels = data[:, 3]
+    if not np.all(np.isfinite(labels) & (labels == np.floor(labels))):
+        raise ValueError(f"{path}: semantic labels must be finite integers")
+    return np.ascontiguousarray(data[:, :3]), labels.astype(int)
 
 
 def load_pair(name, txt, csv):
     """读取配对文件，组装单株带标签点云。"""
     with open(txt, encoding="utf-8-sig") as f:
         cols = f.readline().strip().removeprefix("//").split()
-    raw = np.loadtxt(txt, skiprows=2)
-    tab = np.genfromtxt(csv, delimiter=",", names=True, encoding="utf-8-sig")
-    xyz = np.column_stack([tab["X"], tab["Y"], tab["Z"]])
-    labels = np.asarray(tab["semantic"], dtype=int)
+        declared = int(f.readline())
+        raw = np.loadtxt(f, ndmin=2)
+    if raw.shape[1] < 6 or not len(raw):
+        raise ValueError(f"{txt}: expected nonempty XYZ and RGB data")
+    xyz, labels = _read_coordinates_and_labels(csv)
+    if declared != len(raw) or len(raw) != len(xyz):
+        raise ValueError(f"{name}: point count mismatch (declared={declared}, TXT={len(raw)}, CSV={len(xyz)})")
+    # 法向量和颜色从 TXT 按行取，错位后会把一处的法向量赋给另一处。
+    if not np.isfinite(xyz).all() or not np.isfinite(raw[:, :6]).all():
+        raise ValueError(f"{name}: XYZ and RGB must be finite")
+    mismatch = np.flatnonzero(np.any(np.abs(xyz - raw[:, :3]) > 1e-6, axis=1))
+    if mismatch.size:
+        raise ValueError(f"{name}: TXT/CSV coordinate mismatch at point {mismatch[0] + 1}, check point order")
     rgb = np.clip(raw[:, 3:6], 0, 255).astype(np.uint8)
     normals = None
     if all(c in cols for c in ("Nx", "Ny", "Nz")):

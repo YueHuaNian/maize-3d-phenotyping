@@ -12,7 +12,7 @@ from maize_leaf.morphology import DornbuschBlade, MaizeShapePrior, fit_dornbusch
 from maize_leaf.pipeline import run
 from maize_leaf.surface import MaizeLeafModel, ModelConfig, ThinPlateSplineGCV, fit_leaf, leaf_mesh_grid, surface_orientation_diagnostics, triangle_areas, restrict_to_scan_support
 from maize_leaf.geometry import MovingFrame
-from maize_leaf.quality import mesh_diagnostics, surface_support_diagnostics
+from maize_leaf.quality import audit_model, mesh_diagnostics, surface_support_diagnostics, terminal_section_passed
 
 
 def make_synthetic_maize_leaf():
@@ -165,6 +165,31 @@ class MaizeLeafV2Tests(unittest.TestCase):
         pred = tps.evaluate(xy)
         self.assertLess(float(np.sqrt(np.mean((pred - y) ** 2))), 0.01)
 
+    def test_open_section_and_length_scaled_apex_closure(self):
+        from types import SimpleNamespace
+        model = SimpleNamespace(open_tip=True, length=2.)
+        self.assertTrue(terminal_section_passed(model, 0.04))
+        model.open_tip = False
+        self.assertFalse(terminal_section_passed(model, 0.04))
+        self.assertTrue(terminal_section_passed(model, 1.5e-7))
+        self.assertFalse(terminal_section_passed(model, 2e-7))
+
+    def test_mesh_faces_retain_strip_order_and_fan(self):
+        strip = [[0, 3, 1], [1, 3, 4], [1, 4, 2], [2, 4, 5]]
+        sv, closed = leaf_mesh_grid(1., 3, 3)
+        self.assertEqual(len(sv), 7)
+        np.testing.assert_array_equal(closed, strip + [[3, 6, 4], [4, 6, 5]])
+        sv, opened = leaf_mesh_grid(1., 3, 3, close_tip=False)
+        self.assertEqual(len(sv), 9)
+        np.testing.assert_array_equal(opened, np.vstack([strip, np.array(strip) + 3]))
+
+    def test_repeated_tps_rows_match_full_evaluation(self):
+        rng = np.random.default_rng(12)
+        xy = rng.random((120, 2))
+        tps = ThinPlateSplineGCV(xy, rng.normal(size=120), rng.normal(size=3), 1., 3.)
+        indices = np.repeat(np.arange(120), 31)
+        np.testing.assert_array_equal(tps.evaluate(xy, expand=indices), tps.evaluate(xy[indices]))
+
     def test_shared_geometry_cache_preserves_candidate_surfaces(self):
         """检查共用几何缓存不会改变候选曲面。"""
         xyz, normals, stem, _, hole, margin, _ = make_synthetic_maize_leaf()
@@ -187,6 +212,8 @@ class MaizeLeafV2Tests(unittest.TestCase):
         self.assertTrue(np.all(triangle_areas(res["vertices"], res["faces"]) > 0))
         np.testing.assert_allclose(res["midrib"], res["model"].evaluate(np.column_stack([res["s"], np.zeros(len(res["s"]))])))
         self.assertTrue(res["quality"]["passed"])
+        retained, _ = clean_leaf_points(xyz[~missing], normals[~missing])
+        self.assertEqual(res["quality"], audit_model(res["model"], retained))
         # Tip length should be extended beyond truncated observation.
         self.assertGreater(res["traits"]["completed_length"], res["traits"]["observed_length"])
         # Hole & margin reconstruction accuracy.

@@ -17,7 +17,7 @@ from scipy.spatial import cKDTree
 from maize_leaf.geometry import clean_leaf_points
 from maize_leaf.io import discover, load_pair, sha256_file, write_json
 from maize_leaf.surface import MaizeLeafModel
-from maize_leaf.quality import audit_model
+from maize_leaf.quality import audit_model, terminal_section_passed
 
 
 def model_distances(path, points, nu, nv):
@@ -69,8 +69,14 @@ def main(argv=None):
             after, after_model = model_distances(candidate, points, args.nu, args.nv)
             quality_before = audit_model(before_model, cleaned)
             quality_after = audit_model(after_model, cleaned)
-            spacing = float(np.median(cKDTree(cleaned).query(cleaned, k=2)[0][:, 1]))
+            spacing = quality_before["fit"]["spacing"]
+            closure_failed = {
+                stage: not terminal_section_passed(model, quality["mesh"]["apex_spread"])
+                for stage, model, quality in (("before", before_model, quality_before),
+                                              ("after", after_model, quality_after))
+            }
             records.append({"plant": name, "leaf": lid, "raw_points": len(points),
+                            "apex_closure_failed": closure_failed,
                             "retained_points": len(cleaned), "spacing": spacing,
                             "baseline_sha256": sha256_file(baseline),
                             "candidate_sha256": sha256_file(candidate),
@@ -91,7 +97,10 @@ def main(argv=None):
         for stage in ("before", "after")}}
     summary["quality_passed"] = {stage: sum(r["quality"][stage]["passed"] for r in records)
                                   for stage in ("before", "after")}
-    summary["apex_closure_failed"] = {stage: sum(r["quality"][stage]["mesh"]["apex_spread"] > 1e-8 for r in records)
+    summary["open_terminal_cross_section"] = {
+        stage: sum(r["quality"][stage]["mesh"]["open_terminal_cross_section"] for r in records)
+        for stage in ("before", "after")}
+    summary["apex_closure_failed"] = {stage: sum(r["apex_closure_failed"][stage] for r in records)
                                        for stage in ("before", "after")}
     summary["surface_support_mean_median"] = {
         stage: float(np.median([r["surface_support_mean"][stage] for r in records]))
