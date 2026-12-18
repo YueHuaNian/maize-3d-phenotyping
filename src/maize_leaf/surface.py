@@ -10,14 +10,16 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.interpolate import BSpline, PchipInterpolator
 from scipy.optimize import minimize_scalar
-from scipy.spatial import cKDTree, Delaunay
+from scipy.spatial import cKDTree, Delaunay, QhullError
 from scipy.spatial.distance import cdist
 from .geometry import (
+    MIDRIB_GAP_LIMIT,
     MovingFrame,
     build_normal_aligned_frame,
     clean_leaf_points,
     extract_midrib,
     fit_pspline_gcv,
+    midrib_candidates,
     project_points_to_curve,
     reparameterize_arc_length,
 )
@@ -429,41 +431,66 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     # 该缓存仅属于当前观测点集，不能跨叶片或
     # 跨留出划分复用；TPS 密度不应改变确定性几何。
     cache = {} if _geometry_cache is None else _geometry_cache
+    # 第一步：欧氏连通簇与 SOR 双阶段去噪。
     if "clean" not in cache:
         cache["clean"] = clean_leaf_points(points, normals)
+    p, nrm = cache["clean"]
+    if not _stable_geometry and _geometry_mode != "axis" and ("initial", cfg.seed) not in cache:
+        curves, target = midrib_candidates(p, stem, seed=cfg.seed)
+        cache.update({(name, cfg.seed): values for name, values in curves.items()})
+        cache["distal", cfg.seed] = target
     if _geometry_mode is None and not _stable_geometry:
         from .quality import assemble_audit, mesh_diagnostics, scan_fit_diagnostics, surface_support_diagnostics
         # 在同一组保留扫描点上比较规则曲面；仅重试
         # 一条过度平滑中脉可能消除折叠却恶化贴合。
-        retained, _ = cache["clean"]
         candidates = []
-        candidate_modes = (
-            ("joint", "initial", "smoothed", "axis", "linear")
-            if cfg.include_joint_candidate
-            else ("initial", "smoothed", "axis", "linear")
-        )
+        rejected = []
+        candidate_modes = ("initial", "smoothed", "axis", "linear")
+        if cfg.include_joint_candidate:
+            candidate_modes = ("joint",) + candidate_modes
+        target = cache.get(("distal", cfg.seed))
+        if target is not None:
+            candidate_modes += ("geodesic",)
         for mode in candidate_modes:
-            candidate = fit_leaf(points, stem, normals=normals, prior=prior, cfg=cfg,
-                                 leaf_id=leaf_id, _geometry_mode=mode, _geometry_cache=cache)
+            try:
+                candidate = fit_leaf(points, stem, normals=normals, prior=prior, cfg=cfg,
+                                     leaf_id=leaf_id, _geometry_mode=mode, _geometry_cache=cache)
+            except (ValueError, np.linalg.LinAlgError, QhullError) as exc:
+                if mode != "geodesic":
+                    raise
+                # 新增的可选拟合失败时，仍可从已有曲面中选取通过审计的结果。
+                rejected.append({"geometry_method": mode, "error": str(exc)})
+                continue
             # 质量检查固定用 90 × 25 网格，自定义导出密度时另行采样。
             grid = None
             if (cfg.nu, cfg.nv) == (90, 25):
                 grid = candidate["sv"], candidate["faces"], candidate["vertices"]
-            fit = scan_fit_diagnostics(candidate["model"], retained)
-            support = surface_support_diagnostics(candidate["model"], retained, grid=grid)
+            fit = scan_fit_diagnostics(candidate["model"], p)
+            support = surface_support_diagnostics(candidate["model"], p, grid=grid)
             candidate["traits"].update(scan_distance_median=fit["median"], scan_distance_p95=fit["p95"],
-                                       surface_support_mean=support["mean"])
+                                       surface_support_mean=support["mean"],
+                                       midrib_gap_fraction=support["midrib_gap_fraction"])
+            # 只在已识别出端点错位时核验实际曲面中心，保留其余候选供质量检查回退。
+            if target is not None:
+                model = candidate["model"]
+                tip = model.evaluate([[min(model.length, model.length_obs), 0.]])[0]
+                distance = float(np.linalg.norm(tip - target))
+                candidate["traits"]["distal_distance"] = distance
+                candidate["traits"]["midrib_supported"] = (
+                    distance <= support["midrib_distance_threshold"]
+                    and support["midrib_gap_fraction"] <= MIDRIB_GAP_LIMIT
+                )
             candidate["audit_inputs"] = fit, support, grid
             candidates.append(candidate)
         valid = [r for r in candidates if r["traits"]["orientation_reversed_fraction"] == 0.0]
         if not valid:
             raise ValueError(f"Leaf {leaf_id}: no candidate passed the local orientation check")
         ordered = sorted(valid, key=lambda r: (
+            not r["traits"].get("midrib_supported", True),
             r["traits"]["scan_distance_p95"] + 0.5 * r["traits"]["scan_distance_median"]
             + r["traits"]["surface_support_mean"],
         ))
         best = ordered[0]
-        rejected = []
         for candidate in ordered:
             fit, support, grid = candidate.pop("audit_inputs")
             mesh = mesh_diagnostics(candidate["model"], grid=grid)
@@ -474,12 +501,12 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
             rejected.append({"geometry_method": candidate["traits"]["geometry_method"],
                              "quality": candidate["quality"]})
         best["traits"]["candidate_quality_rejections"] = rejected
-        best["traits"]["geometry_candidates"] = [
-            {k: r["traits"][k] for k in ("geometry_method", "orientation_reversed_fraction",
-                                         "scan_distance_median", "scan_distance_p95",
-                                         "surface_support_mean")}
-            for r in candidates
-        ]
+        fields = ("geometry_method", "orientation_reversed_fraction", "scan_distance_median",
+                  "scan_distance_p95", "surface_support_mean", "midrib_gap_fraction")
+        if target is not None:
+            best["traits"]["distal_reference_xyz"] = target.tolist()
+            fields += ("distal_distance", "midrib_supported")
+        best["traits"]["geometry_candidates"] = [{k: r["traits"][k] for k in fields} for r in candidates]
         spacing = best["quality"]["fit"]["spacing"]
         if ((best["traits"]["scan_distance_p95"] > 3.0 * spacing or not best["quality"]["passed"])
                 and cfg.max_tps_points < cfg.refine_tps_points):
@@ -489,8 +516,11 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
                 dense = fit_leaf(points, stem, normals=normals, prior=prior,
                                  cfg=replace(cfg, max_tps_points=cfg.refine_tps_points), leaf_id=leaf_id,
                                  _geometry_cache=cache)
+                loses_tip = (best["traits"].get("midrib_supported", False)
+                             and not dense["traits"].get("midrib_supported", False))
                 accepted = (not best["quality"]["passed"] or (
-                    dense["traits"]["scan_distance_p95"] <= best["traits"]["scan_distance_p95"]
+                    not loses_tip
+                    and dense["traits"]["scan_distance_p95"] <= best["traits"]["scan_distance_p95"]
                     and dense["traits"]["scan_distance_median"] <= best["traits"]["scan_distance_median"]
                     and dense["traits"]["surface_support_mean"] <= best["traits"]["surface_support_mean"]))
                 refinement.update(accepted=bool(accepted), refined_p95=dense["traits"]["scan_distance_p95"])
@@ -509,16 +539,12 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
         return best
 
     mode = _geometry_mode or "axis"
-    _stable_geometry = mode == "axis"
     rng = np.random.default_rng(cfg.seed)
 
-    # 第一步：欧氏连通簇与 SOR 双阶段去噪。
-    p, nrm = cache["clean"]
-
     # 第二步：L1 骨架、主曲线中脉与法向对齐 RMF 初始化。
-    geometry_key = ("axis" if _stable_geometry else "initial", cfg.seed)
-    if geometry_key not in cache:
-        cache[geometry_key] = extract_midrib(p, stem, seed=cfg.seed, stabilize=_stable_geometry)
+    geometry_key = (mode if mode in ("axis", "geodesic") else "initial", cfg.seed)
+    if mode == "axis" and geometry_key not in cache:
+        cache[geometry_key] = extract_midrib(p, stem, seed=cfg.seed, stabilize=True)
     midrib_0, length_0, s_proj_0, spacing, midrib_lam = cache[geometry_key]
     if mode == "linear":
         # 单调主轴坐标的纵向曲率由 TPS 高度承载；

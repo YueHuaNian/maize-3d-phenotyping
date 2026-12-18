@@ -18,6 +18,12 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
 
 
+MIDRIB_SAMPLES = 250
+MIDRIB_GAP_LIMIT = .05
+MIDRIB_SUPPORT_SPACINGS = 5.
+GEODESIC_NEIGHBORS = 12
+
+
 def unit(v):
     """按最后一维归一化向量，并用小量避免零向量除零。"""
     return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
@@ -186,10 +192,11 @@ def fit_stem_centerline(points):
     return sampled, {"s": ss.tolist(), "xyz": sampled.tolist(), "spline": spline_dict(curve), "gcv_lambda": lam}
 
 
-def geodesic_order(points, stem, k_nn=12):
+def geodesic_order(points, stem, k_nn=GEODESIC_NEIGHBORS, *, bridge_components=True):
     """从靠近茎秆的叶基出发，用近邻图最短路近似叶片测地次序。
 
-    Approximate intrinsic leaf geodesic coordinate from stem attachment via kNN + Dijkstra."""
+    默认补连断开的骨架。检查实测叶尖时关闭补连，不可达点的距离为无穷大。
+    """
     tree = cKDTree(points)
     dist, idx = tree.query(points, k=min(k_nn + 1, len(points)))
     spacing = float(np.median(dist[:, 1]))
@@ -199,7 +206,7 @@ def geodesic_order(points, stem, k_nn=12):
     graph = graph.maximum(graph.T)
 
     ncomp, labels = connected_components(graph)
-    if ncomp > 1:
+    if bridge_components and ncomp > 1:
         graph = graph.tolil()
         active = labels == np.argmax(np.bincount(labels))
         while not np.all(active):
@@ -335,20 +342,14 @@ def l1_medial_skeleton(points, n_samples=180, n_iters=10, mu=0.15, seed=2026):
     return X, spacing
 
 
-def _axis_midrib(points, stem, axis, regularized=False):
-    """骨架丢失叶身范围时，以数据支撑的主轴坐标回退估计中脉。
-
-    Data-supported fallback when contracted skeleton nodes lose blade extent.
-
-    Section medians follow the dominant spatial coordinate, so an incomplete
-    skeleton cannot introduce a loop inside an otherwise unfolded blade.
-    """
-    coordinate = points @ axis
-    edges = np.linspace(coordinate.min(), coordinate.max(), 25 if regularized else 33)
+def _section_midrib(points, stem, coordinate, *, bins=32, min_points=3, n_basis=16,
+                    lam_bounds=(1e-5, 1e2)):
+    """沿给定纵向坐标取截面中位点，从靠茎端开始拟合样条。"""
+    edges = np.linspace(coordinate.min(), coordinate.max(), bins + 1)
     nodes = np.asarray([
         np.median(points[(coordinate >= a) & (coordinate <= b)], axis=0)
         for a, b in zip(edges[:-1], edges[1:])
-        if np.sum((coordinate >= a) & (coordinate <= b)) >= (6 if regularized else 3)
+        if np.sum((coordinate >= a) & (coordinate <= b)) >= min_points
     ])
     if len(nodes) < 4:
         return None
@@ -356,25 +357,89 @@ def _axis_midrib(points, stem, axis, regularized=False):
     if endpoint_distances[0] > endpoint_distances[1]:
         nodes = nodes[::-1]
     s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(nodes, axis=0), axis=1))]
-    curve, lam = fit_pspline_gcv(
-        s, nodes, n_basis=8 if regularized else 16,
-        lam_bounds=(1.0, 1e4) if regularized else (1e-5, 1e2),
-    )
+    curve, lam = fit_pspline_gcv(s, nodes, n_basis=n_basis, lam_bounds=lam_bounds)
     curve, length = reparameterize_arc_length(curve)
     return curve, length, lam
 
 
-def extract_midrib(points, stem, max_graph_points=4500, n_principal_iters=2, seed=2026, stabilize=False):
-    """组合骨架、测地排序和主曲线迭代，提取叶片中脉。
+def midrib_support(xyz, tree, spacing):
+    """按三维弧长统计距保留点超过五倍点间距的最长连续段。"""
+    distances = tree.query(xyz)[0]
+    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xyz, axis=0), axis=1))]
+    threshold = MIDRIB_SUPPORT_SPACINGS * spacing
+    edges = np.diff(np.r_[False, distances > threshold, False].astype(int))
+    starts = np.flatnonzero(edges == 1)
+    ends = np.flatnonzero(edges == -1) - 1
+    gap = np.max(arc[ends] - arc[starts], initial=0.)
+    return {"midrib_distance_threshold": float(threshold),
+            "midrib_max_distance": float(distances.max()),
+            "midrib_gap_fraction": float(gap / max(arc[-1], 1e-12))}
 
-    L1-Medial Skeleton (Huang et al. 2013) + Geodesic ordering + Principal Curve refinement."""
+
+def _geodesic_alternative(points, stem, curve, length, max_graph_points, seed):
+    """检测主轴排序把远端排到叶身的情形，返回新候选及实测远端中心。"""
+    if len(points) <= GEODESIC_NEIGHBORS:
+        return None
+    graph_points = points
+    if max_graph_points is not None and len(points) > max_graph_points:
+        if max_graph_points <= GEODESIC_NEIGHBORS:
+            return None
+        idx = np.random.default_rng(seed).choice(len(points), max_graph_points, replace=False)
+        graph_points = points[np.sort(idx)]
+    # 从已有叶基出发。断片之间没有实测路径，不能用人为补的边判定叶尖。
+    xyz = curve(np.linspace(0., length, MIDRIB_SAMPLES))
+    geo, step = geodesic_order(graph_points, xyz[:1], bridge_components=False)
+    if not np.all(np.isfinite(geo)):
+        return None
+    far = np.quantile(geo, .99)
+    near_tip = cKDTree(graph_points).query(xyz[-1], k=GEODESIC_NEIGHBORS)[1]
+    # 两条分支从叶基出发的路程可能相近。直接检查远端点群是否已被覆盖。
+    if np.any(geo[near_tip] >= far):
+        return None
+
+    distal = graph_points[geo >= far]
+    distances, locations = cKDTree(xyz).query(distal)
+    if np.any(distances <= MIDRIB_SUPPORT_SPACINGS * step):
+        return None
+    # 投影已落在最后 5% 时，允许较宽的叶尖和正常的弯垂。
+    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xyz, axis=0), axis=1))]
+    if np.median(arc[locations]) >= .95 * arc[-1]:
+        return None
+
+    alternative = _section_midrib(graph_points, stem, geo, n_basis=8, lam_bounds=(.1, 1e2))
+    if alternative is None:
+        return None
+    new_curve, new_length, lam = alternative
+    tree = cKDTree(points)
+    spacing = step if graph_points is points else float(np.median(tree.query(points, k=2)[0][:, 1]))
+    new_xyz = new_curve(np.linspace(0., new_length, MIDRIB_SAMPLES))
+    target = np.median(distal, axis=0)
+    support = midrib_support(new_xyz, tree, spacing)
+    if (np.linalg.norm(new_xyz[-1] - target) > support["midrib_distance_threshold"]
+            or support["midrib_gap_fraction"] > MIDRIB_GAP_LIMIT):
+        return None
+    projection = project_points_to_curve(points, new_curve, new_length)
+    return (new_curve, new_length, projection, spacing, lam), target
+
+
+def extract_midrib(points, stem, max_graph_points=4500, n_principal_iters=2, seed=2026, stabilize=False):
+    """提取单条中脉。独立测量时优先使用通过端点与连续支撑检查的测地曲线。"""
     if stabilize:
         _, _, axes = np.linalg.svd(points - np.median(points, axis=0), full_matrices=False)
-        fallback = _axis_midrib(points, stem, axes[0], regularized=True)
+        fallback = _section_midrib(points, stem, points @ axes[0], bins=24, min_points=6,
+                                   n_basis=8, lam_bounds=(1., 1e4))
         if fallback is not None:
             curve, length, lam = fallback
             spacing = float(np.median(cKDTree(points).query(points, k=2)[0][:, 1]))
             return curve, length, project_points_to_curve(points, curve, length), spacing, lam
+    curves, _ = midrib_candidates(points, stem, max_graph_points, n_principal_iters, seed)
+    return curves.get("geodesic", curves["initial"])
+
+
+def midrib_candidates(points, stem, max_graph_points=4500, n_principal_iters=2, seed=2026):
+    """返回中脉候选与可选的实测远端参照，供叶面选模比较。
+
+    L1-Medial Skeleton (Huang et al. 2013) + Geodesic ordering + Principal Curve refinement."""
     if len(points) >= 60:
         skel, spacing = l1_medial_skeleton(points, seed=seed)
         geo, _ = geodesic_order(skel, stem, k_nn=8)
@@ -440,17 +505,23 @@ def extract_midrib(points, stem, max_graph_points=4500, n_principal_iters=2, see
     _, _, axes = np.linalg.svd(points - np.median(points, axis=0), full_matrices=False)
     axis = axes[0]
     axial_points = points @ axis
-    axial_curve = curve(np.linspace(0.0, length, 250)) @ axis
+    axial_curve = curve(np.linspace(0.0, length, MIDRIB_SAMPLES)) @ axis
     span = float(np.diff(np.quantile(axial_points, [0.01, 0.99]))[0])
     steps = np.diff(axial_curve)
     backtrack = min(float(np.maximum(steps, 0).sum()), float(np.maximum(-steps, 0).sum()))
-    if np.ptp(axial_curve) < 0.95 * span or backtrack > 0.08 * span:
-        fallback = _axis_midrib(points, stem, axis)
-        if fallback is not None:
-            curve, length, lam = fallback
-            s_proj = project_points_to_curve(points, curve, length)
+    fallback = _section_midrib(points, stem, axial_points)
+    if fallback is not None and (np.ptp(axial_curve) < 0.95 * span or backtrack > 0.08 * span):
+        curve, length, lam = fallback
+        s_proj = project_points_to_curve(points, curve, length)
 
-    return curve, length, s_proj, spacing, lam
+    curves = {"initial": (curve, length, s_proj, spacing, lam)}
+    target = None
+    # 轴向跨度正常的主曲线也可能提前结束，端点核验独立于跨度门槛。
+    if fallback is not None:
+        alternative = _geodesic_alternative(points, stem, fallback[0], fallback[1], max_graph_points, seed)
+        if alternative is not None:
+            curves["geodesic"], target = alternative
+    return curves, target
 
 
 def double_reflection_rmf(points, tangents, n0=None):

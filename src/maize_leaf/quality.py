@@ -5,6 +5,7 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
+from .geometry import MIDRIB_SAMPLES, midrib_support
 from .surface import surface_orientation_diagnostics, triangle_areas
 
 
@@ -28,7 +29,11 @@ def surface_support_diagnostics(model, points, nu=90, nv=25, *, grid=None):
     weights = areas[observed]
     spacing = float(np.median(tree.query(points, k=2)[0][:, 1]))
     threshold = max(5 * spacing, .1 * model.blade.w_max)
+    # 检查最终叶面的中心轨迹，只计观测段，避免把先验延伸段算成缺口。
+    s = np.linspace(0., min(model.length, model.length_obs), MIDRIB_SAMPLES)
+    center = model.evaluate(np.column_stack([s, np.zeros_like(s)]))
     return {"mean": float(np.average(distances, weights=weights)),
+            **midrib_support(center, tree, spacing),
             "area": float(weights.sum()), "nu": nu, "nv": nv,
             "max_distance": float(np.max(all_distances)),
             "far_area_threshold": threshold,
