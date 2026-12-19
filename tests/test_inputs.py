@@ -73,6 +73,16 @@ class PairedScanTests(unittest.TestCase):
         self.assertEqual(list(out.iterdir()), [summary])
         self.assertEqual(summary.read_text(), "prior results")
 
+    def test_unrelated_models_are_detected_before_writing(self):
+        out = self.root / "out"
+        stale = out / "plant_p/leaves/leaf_03_model.npz"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"old")
+        with self.assertRaisesRegex(ValueError, "other leaves"):
+            run(self.root, out)
+        self.assertEqual(stale.read_bytes(), b"old")
+        self.assertFalse((out / "model_manifest.json").exists())
+
 
 class ScoringInputTests(unittest.TestCase):
     def setUp(self):
@@ -100,3 +110,19 @@ class ScoringInputTests(unittest.TestCase):
         write_csv(self.classes, [{**self.leaf, "cluster_kmeans": "unlabeled"}])
         with self.assertRaisesRegex(ValueError, "Unknown cluster_kmeans"):
             index.load_joined_inputs(self.root, self.classes)
+
+    def test_extra_classes_and_same_ids_with_changed_features_are_rejected(self):
+        first = {**self.leaf, "cluster_kmeans": "expanded"}
+        write_csv(self.classes, [first, {**first, "leaf_id": 2}])
+        with self.assertRaisesRegex(ValueError, "Unexpected classification"):
+            index.load_joined_inputs(self.root, self.classes)
+        write_csv(self.classes, [{**first, "relative_height": .3}])
+        with self.assertRaisesRegex(ValueError, "relative_height"):
+            index.load_joined_inputs(self.root, self.classes)
+
+    def test_lda_selection_preserves_kmeans_input_column(self):
+        write_csv(self.classes, [{**self.leaf, "cluster_kmeans": "expanded", "cluster_lda": "drooping",
+                                  "pose_method": "lda", "pose_class": "drooping"}])
+        _, _, joined, _ = index.load_joined_inputs(self.root, self.classes)
+        self.assertEqual(joined[0]["cluster_kmeans"], "expanded")
+        self.assertEqual(joined[0]["pose_class"], "drooping")

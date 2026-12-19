@@ -2,7 +2,7 @@
 
 功能说明：
     在线模式与离线模式共用 src/maize_leaf/viewer.html 模板，支持：
-    - 自由切换全部植株、整株/单叶视角及“紧缩/舒展/下垂”四因素姿态着色；
+    - 切换植株、整株或单叶视角，按 K-means、LDA 或重建区域着色；
     - 默认仅展示观测支撑面，可按需勾选查看插值/外推面；
     - 点选叶片时保留三维网格缓冲与当前视角，避免重绘卡顿。
 
@@ -33,13 +33,14 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".vendor")]
 os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".cache" / "matplotlib"))
 
 import numpy as np
+from maize_leaf.batch import classification_metadata, read_report, verify_viewer_inputs, viewer_paths
+from maize_leaf.geometry import MIDRIB_GAP_LIMIT
 from maize_leaf.io import discover, load_pair, read_csv, read_ply
 from maize_leaf.surface import COLORS, REGIONS, MaizeLeafModel
 from maize_leaf.viz import ensure_plotly_js
 
 
-DEFAULT_CLASSIFICATION_CSV = ROOT / "outputs" / "classification_v2" / "leaf_classifications.csv"
-DEFAULT_INDEX_DIR = ROOT / "outputs" / "index_v2"
+DEFAULT_ROOT = ROOT / "outputs/maize_v2"
 
 CLASS_META = {
     "convergent": dict(zh="紧缩", en="convergent", color="#1f77b4", rgb=(31, 119, 180)),
@@ -49,6 +50,7 @@ CLASS_META = {
 
 COLOR_MODE_COLUMNS = {
     "kmeans": ("cluster_kmeans", "五因素姿态分类 (K-means)"),
+    "lda": ("cluster_lda", "四因素收缩 LDA"),
 }
 
 
@@ -105,6 +107,14 @@ def load_classifications(csv_path):
                 "tip_gain", "droop_ratio",
             ),
             cluster_kmeans=row.get("cluster_kmeans", "").strip(),
+            pose_class=row.get("pose_class") or row.get("cluster_kmeans"),
+            pose_method=row.get("pose_method") or "kmeans",
+            cluster_lda=row.get("cluster_lda") or None,
+            lda_prediction=row.get("lda_prediction") or None,
+            lda_max_probability=_parse_float(row.get("lda_max_probability")),
+            **{k: _parse_bool(row.get(k)) if row.get(k) else None for k in (
+                "lda_lopo_switched", "classifier_disagreement", "classification_review_required",
+                "changed_by_height_weight", "endpoint_sensitive")},
             cluster_kmeans_lopo_oof=row.get("cluster_kmeans_lopo_oof", "").strip(),
             lopo_switched=_parse_bool(row.get("lopo_switched")),
             distance_ratio_r=_parse_float(row.get("distance_ratio_r")),
@@ -129,12 +139,15 @@ def load_ideotype_indices(index_dir):
             plant_out[pid] = dict(
                 plant_id=pid,
                 rank=int(_parse_float(row.get("rank")) or 0),
+                rank_scenario=row.get("rank_scenario"),
                 **_float_fields(
                     row,
                     "composite_index_i", "arch_index_ia", "leaf_index_il",
                     "s_envelope", "s_light", "s_composition",
                     "mean_s_angle", "mean_s_proj",
                     "mean_s_entropy", "mean_s_far_dz",
+                    "rank_p025", "rank_p975", "top1_frequency", "top3_frequency",
+                    "most_influential_leaf", "score_delta_without_leaf", "rank_without_leaf",
                 ),
             )
     if leaf_csv.is_file():
@@ -146,10 +159,14 @@ def load_ideotype_indices(index_dir):
             leaf_out[(pid, lid)] = dict(
                 plant_id=pid,
                 leaf_id=lid,
+                review_required=_parse_bool(row.get("review_required")),
+                review_reasons=row.get("review_reasons"),
+                pose_method=row.get("pose_method"),
                 **_float_fields(
                     row,
                     "leaf_index_il", "theta_target_deg", "stem_leaf_angle_deg", "s_angle", "s_proj",
                     "s_entropy", "s_far_dz", "far_dz_norm",
+                    "class_switch_rate", "refit_switch_rate",
                 ),
             )
     return plant_out, leaf_out
@@ -160,16 +177,21 @@ def _class_info(cls_name):
     return CLASS_META.get(cls_name, dict(zh="未分类", en="unknown", color="#8c8c8c", rgb=(140, 140, 140)))
 
 
-def _leaf_hover_text(leaf_id, cls_rec, active_mode, leaf_index=None):
+def _leaf_hover_text(leaf_id, cls_rec, leaf_index=None):
     """组合叶片编号、分类、五因素、单叶指数和质量提示文字。"""
     if not cls_rec:
         return f"叶片 {leaf_id}"
-    col, mode_label = COLOR_MODE_COLUMNS.get(active_mode, ("cluster_kmeans", "五因素姿态分类 (K-means)"))
-    cls_key = cls_rec.get(col, "")
+    cls_key = cls_rec.get("pose_class") or cls_rec.get("cluster_kmeans", "")
+    mode_label = COLOR_MODE_COLUMNS.get(cls_rec.get("pose_method"), COLOR_MODE_COLUMNS["kmeans"])[1]
     cm = _class_info(cls_key)
     flags = []
     if cls_rec.get("ambiguous_r080"):
         flags.append("边界模糊 r>0.80")
+    if cls_rec.get("cluster_lda"):
+        flags.append("K-means " + _class_info(cls_rec["cluster_kmeans"])["zh"]
+                     + " / LDA " + _class_info(cls_rec["cluster_lda"])["zh"])
+    if leaf_index and leaf_index.get("class_switch_rate") is not None:
+        flags.append(f"扰动换类 {leaf_index['class_switch_rate']:.1%}")
     flag_line = f"<br><b>标记:</b> {' · '.join(flags)}" if flags else ""
     def fmt(name, digits=3):
         """将可选表型值格式化为悬浮提示文本。"""
@@ -190,7 +212,7 @@ def _leaf_hover_text(leaf_id, cls_rec, active_mode, leaf_index=None):
             f" (角 {points('s_angle')} / 投 {points('s_proj')} / 熵 {points('s_entropy')} / Δz {points('s_far_dz')})"
         )
     return (
-        f"<b>叶片 {leaf_id} · {cm['zh']} ({cm['en']})</b> [{mode_label}]"
+        f"<b>叶片 {leaf_id} · {cm['zh']} ({cm['en']})</b> [判类依据 {mode_label}]"
         f"<br>茎叶角 θ={fmt('stem_leaf_angle_deg', 1)}° | 同株相对投影面积 P={fmt('rel_projected_area')} | 俯仰熵 H={fmt('pitch_entropy_b12')}"
         f"{angle_line}"
         f"<br>相对着生高度 h={fmt('relative_height')} | 远端高差 Δz={fmt('far_end_height_diff')} | 观测覆盖率={fmt('coverage_observed')}"
@@ -231,6 +253,10 @@ def load_leaf_output(leaves_dir, leaf_id):
     midrib = np.asarray(json.loads((leaves_dir / f"{key}_midrib.json").read_text(encoding="utf-8"))["xyz"])
     traits_path = leaves_dir / f"{key}_traits.json"
     traits = json.loads(traits_path.read_text(encoding="utf-8")) if traits_path.is_file() else {}
+    support = read_report(leaves_dir / f"{key}_quality.json").get("support", {})
+    gap = support.get("midrib_gap_fraction", traits.get("midrib_gap_fraction"))
+    traits["midrib_gap_fraction"] = gap
+    traits["midrib_review_required"] = gap > MIDRIB_GAP_LIMIT if gap is not None else None
     return dict(
         leaf_id=leaf_id,
         points=pts[:, :3],
@@ -239,6 +265,7 @@ def load_leaf_output(leaves_dir, leaf_id):
         faces=faces[:, 1:4],
         face_regions=faces[:, 4].astype(int) if faces.shape[1] > 4 else np.zeros(len(faces), dtype=int),
         midrib=midrib,
+        midrib_gaps=support.get("midrib_gaps_xyz", []),
         traits=traits,
     )
 
@@ -333,7 +360,8 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
             if angle is not None:
                 leaf_idx = {**leaf_idx, "stem_leaf_angle_deg": angle,
                             "theta_delta_deg": angle - leaf_idx["theta_target_deg"]}
-        cls_key = cls_rec.get(cls_col, "") if (use_class and cls_rec) else (cls_rec.get("cluster_kmeans", "") if cls_rec else "")
+        cls_key = (cls_rec.get(cls_col) if use_class else cls_rec.get("pose_class")) if cls_rec else ""
+        hover_txt = _leaf_hover_text(lid, cls_rec, leaf_idx)
         cm = _class_info(cls_key)
         is_ambig = bool(cls_rec and cls_rec.get("ambiguous_r080"))
         is_sw = bool(cls_rec and cls_rec.get("lopo_switched"))
@@ -365,9 +393,17 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
                 x=m[:, 0].tolist(), y=m[:, 1].tolist(), z=m[:, 2].tolist(),
                 line=dict(color=midrib_color, width=midrib_width),
                 showlegend=False,
-                hovertext=_leaf_hover_text(lid, cls_rec, color_by, leaf_idx) if cls_rec else f"叶片 {lid} 中脉",
+                hovertext=hover_txt,
                 hoverinfo="text",
             ))
+            for segment in item.get("midrib_gaps", []):
+                g = np.round(segment, 5)
+                traces.append(dict(
+                    type="scatter3d", mode="lines", name=prefix + "中脉支撑缺口", group="midrib", leaf_id=lid,
+                    x=g[:, 0].tolist(), y=g[:, 1].tolist(), z=g[:, 2].tolist(),
+                    line=dict(color="#dc2626", width=9), showlegend=False,
+                    hovertext=f"叶片 {lid} · 中脉支撑缺口", hoverinfo="text",
+                ))
             mid_idx = int(len(m) * 0.58)
             pt_lbl = m[min(mid_idx, len(m) - 1)]
             label_x.append(float(pt_lbl[0]))
@@ -377,13 +413,12 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
             lbl = f"L{lid} {cm['zh']}{mark}" if cls_rec else f"L{lid}"
             label_text.append(lbl)
             label_colors.append(cm["color"] if cls_rec else "#16372e")
-            label_hover.append(_leaf_hover_text(lid, cls_rec, color_by, leaf_idx) if cls_rec else f"叶片 {lid}")
+            label_hover.append(hover_txt)
 
         if item["vertices"] is not None and len(item["faces"]):
             v = np.round(item["vertices"], 5)
             f, fr = item["faces"], item["face_regions"]
             if use_class:
-                hover_txt = _leaf_hover_text(lid, cls_rec, color_by, leaf_idx)
                 r_c, g_c, b_c = cm["rgb"]
                 traces.append(dict(
                     type="mesh3d",
@@ -427,6 +462,8 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
             classification=cls_rec,
             ideotype=leaf_idx,
             active_class=cls_key,
+            midrib_gap_fraction=item["traits"].get("midrib_gap_fraction"),
+            midrib_review_required=item["traits"].get("midrib_review_required"),
             support_review_required=bool(item["traits"].get("support_review_required", False)),
             support_far_area_fraction=item["traits"].get("support_far_area_fraction"),
         ))
@@ -478,10 +515,20 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
 APP_HTML = (ROOT / "src/maize_leaf/viewer.html").read_text(encoding="utf-8")
 
 
-def load_classification_metadata(csv_path):
+def load_classification_metadata(csv_path, records=None):
     """读取当前分类模型的特征、权重及规则元数据。"""
-    path = Path(csv_path).parent / "classification_report.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    report = classification_metadata(csv_path) if csv_path and Path(csv_path).is_file() else {}
+    records = records or {}
+    methods = {row["pose_method"] for row in records.values()}
+    method = report.get("pose_method", next(iter(methods), "kmeans"))
+    if method not in COLOR_MODE_COLUMNS or methods - {method}:
+        raise ValueError("Inconsistent pose methods in viewer inputs")
+    has_lda = (all(r["cluster_lda"] in CLASS_META for r in records.values()) if records
+               else bool(report.get("lda")))
+    if method == "lda" and not has_lda:
+        raise ValueError("Missing LDA predictions for this batch")
+    return {"primary_model": report.get("primary_model", {}), "pose_method": method, "has_lda": has_lda,
+            "unmatched_leaves": report.get("paired_holdout", {}).get("unmatched_leaves", [])}
 
 
 def viewer_page(bootstrap=None, offline=False):
@@ -542,7 +589,7 @@ def make_handler(root, catalog, init_plant, init_leaf, classifications, init_col
                     leaf = int(qs["leaf"][0]) if "leaf" in qs else None
                     if plant not in catalog or leaf is not None and leaf not in catalog[plant]:
                         raise ValueError("Unknown plant or leaf")
-                    if mode not in ("kmeans", "region"):
+                    if mode not in (*COLOR_MODE_COLUMNS, "region"):
                         raise ValueError("Unknown coloring mode")
                     body = scene_json(plant, leaf, mode)
                 except ValueError as exc:
@@ -593,6 +640,7 @@ def _export_report_links(classification_csv, index_dir, out_dir):
     ]
     if index_dir is not None:
         reports.append((Path(index_dir) / "index_analysis.html", "株型指数与验证报告"))
+        reports.append((Path(index_dir) / "leaf_review.csv", "逐叶复核清单"))
     links = []
     for source, label in reports:
         if source.is_file():
@@ -603,43 +651,75 @@ def _export_report_links(classification_csv, index_dir, out_dir):
     return " · ".join(links)
 
 
-def export_classification_viewer(root, classification_csv, out_dir, default_color_by="kmeans",
-                                 index_dir=DEFAULT_INDEX_DIR):
+def _manual_review_card(unmatched, catalog):
+    """仅为当前导出的植株生成链接，和几何、稳定性复核分开列出。"""
+    from html import escape
+    links = []
+    for row in unmatched:
+        plant, lid = row["plant_id"], int(row["leaf_id"])
+        if lid in catalog.get(plant, ()):
+            links.append(f'<a href="plant_{quote(plant)}.html?leaf={lid}">{escape(plant)} · 叶 {lid}</a>')
+    if not links:
+        return ""
+    return (f'<div class="card" id="manual-review"><b>人工标注对照 · {len(links)} 片</b>'
+            '<p>整株留出时，K-means 和 LDA 对以下叶片的预测均与人工标注不同。</p>'
+            '<div class="chips">' + ''.join(links) + '</div></div>')
+
+
+def export_classification_viewer(root, classification_csv, out_dir, default_color_by=None, index_dir=None):
     """导出与在线查看器一致的离线 HTML 目录（index.html + 逐株页面，无需联网或本地服务）。"""
     from html import escape
+    verify_viewer_inputs(root, classification_csv, index_dir)
     out_dir = Path(out_dir)
     classifications = load_classifications(classification_csv)
-    if not classifications:
+    if classification_csv and not classifications:
         raise FileNotFoundError(f"Classification CSV not found or empty: {classification_csv}")
     catalog = scan_catalog(root)
     if not catalog:
         raise FileNotFoundError(f"No modeled plants under {root}")
-    metadata = load_classification_metadata(classification_csv)
+    metadata = load_classification_metadata(classification_csv, classifications)
+    method = metadata["pose_method"] if classifications else "region"
+    default_color_by = default_color_by or method
+    if default_color_by == "lda" and not metadata["has_lda"]:
+        raise ValueError("LDA coloring requires a classification table with LDA predictions")
     plant_indices, leaf_indices = load_ideotype_indices(index_dir)
     has_idx = bool(plant_indices)
     out_dir.mkdir(parents=True, exist_ok=True)
     ensure_plotly_js(out_dir)
     counts = {c: 0 for c in CLASS_META}
     total = ambiguous = 0
-    index_rows = []
+    index_rows, review_rows = [], []
     for plant in catalog:
         scene = load_scene_from_outputs(root, plant)
         # Class mesh traces also carry per-face region colors for offline mode switching.
         payload = scene_to_plotly_payload(
-            scene, classifications, "kmeans",
+            scene, classifications, method,
             plant_indices=plant_indices, leaf_indices=leaf_indices,
         )
         bootstrap = dict(offline=True, catalog=catalog, initial_plant=plant, initial_leaf=None,
-                         initial_color_by=default_color_by, payload=payload, has_classification=True,
+                         initial_color_by=default_color_by, payload=payload, has_classification=bool(classifications),
                          classification_metadata=metadata)
         (out_dir / f"plant_{plant}.html").write_text(viewer_page(bootstrap, offline=True), encoding="utf-8")
         info = payload["info"]
         cc = info["class_counts"]
         n = info["leaf_count"]
         total += n
+        if not classifications:
+            index_rows.append(f'<li><a href="plant_{quote(plant)}.html">{escape(plant)} · {n} 片叶</a></li>')
+            continue
         ambiguous += info["n_ambiguous"]
         for c in counts:
             counts[c] += cc[c]
+        for item in info["leaves"]:
+            idx = item["ideotype"] or {}
+            if not idx.get("review_required"):
+                continue
+            lid = item["leaf_id"]
+            rate = idx.get("class_switch_rate")
+            rate_text = f"{rate:.1%}" if rate is not None else "未测"
+            review_rows.append((-(rate or 0), plant, lid,
+                f'<tr><td><a href="plant_{quote(plant)}.html?leaf={lid}">{escape(plant)} · 叶 {lid}</a></td>'
+                f'<td>{rate_text}</td><td>{escape(idx.get("review_reasons") or "")}</td></tr>'))
         cells = "".join(f'<td style="color:{CLASS_META[c]["color"]}">{cc[c]}</td>' for c in counts)
         pidx = plant_indices.get(plant)
         idx_cells = ""
@@ -649,32 +729,49 @@ def export_classification_viewer(root, classification_csv, out_dir, default_colo
                              f'<td>{pidx["arch_index_ia"]:.1f}</td><td>{pidx["leaf_index_il"]:.1f}</td>')
             else:
                 idx_cells = '<td>—</td><td>—</td><td>—</td><td>—</td>'
+            rate = pidx.get("top3_frequency") if pidx else None
+            idx_cells += f'<td>{rate:.1%}</td>' if rate is not None else '<td>—</td>'
+        gaps = [l["midrib_review_required"] for l in info["leaves"]]
+        gap_text = sum(gaps) if None not in gaps else "未测"
         index_rows.append(f'<tr><td><a href="plant_{quote(plant)}.html">{escape(plant)}</a></td>'
-                          f'<td>{n}</td>{cells}<td>{info["n_ambiguous"]}</td>{idx_cells}</tr>')
+                          f'<td>{n}</td>{cells}<td>{info["n_ambiguous"]}</td><td>{gap_text}</td>{idx_cells}</tr>')
+    index = out_dir / "index.html"
+    if not classifications:
+        index.write_text('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>玉米三维模型</title>'
+                         '<body style="margin:4%;font:16px/1.8 system-ui"><h1>玉米三维模型</h1><ul>'
+                         + ''.join(index_rows) + '</ul></body></html>', encoding="utf-8")
+        print(f"Exported {len(catalog)} plants / {total} leaves -> {index}", flush=True)
+        return index
     weight = metadata.get("primary_model", {}).get("height_weight", "未记录")
     far_weight = metadata.get("primary_model", {}).get("far_height_diff_weight", "未记录")
-    idx_headers = '<th>排名</th><th>综合 I</th><th>构型 I_A</th><th>叶形 I_L</th>' if has_idx else ''
+    idx_headers = '<th>排名</th><th>综合 I</th><th>构型 I_A</th><th>叶形 I_L</th><th>进入前三</th>' if has_idx else ''
+    method_name = "四因素收缩 LDA" if method == "lda" else "五因素 K-means"
+    review_table = ""
+    if review_rows:
+        review_table = (f'<div class="card"><b>逐叶复核 · {len(review_rows)} 片</b>'
+                        '<p>按固定模型重新判类时的换类频率排序，点击叶号可直接定位。</p>'
+                        '<div class="table-scroll"><table><tr><th>植株与叶号</th><th>换类频率</th><th>复核原因</th></tr>'
+                        + ''.join(r[-1] for r in sorted(review_rows)) + '</table></div></div>')
     report_links = _export_report_links(classification_csv, index_dir if has_idx else None, out_dir)
     html = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>玉米叶片 · 五因素分类与株型符合度总览</title>
+<title>玉米叶片 · {method_name} 与株型符合度总览</title>
 <style>body{{margin:0;background:#f2f5f3;color:#183e32;font:15px/1.6 system-ui,'Microsoft YaHei',sans-serif}}
 header{{background:#123f33;color:#fff;padding:24px}}h1{{font-size:24px;margin:0}}
 main{{max-width:1100px;margin:auto;padding:24px}}.card{{background:#fff;padding:20px;border:1px solid #dce5df;border-radius:12px;margin-bottom:18px}}
 table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;padding:11px;border-bottom:1px solid #e5ece7}}
 a{{color:#197452}}.chips{{display:flex;gap:20px;flex-wrap:wrap}}.table-scroll{{overflow:auto}}
-</style><header><h1>玉米叶片 · 五因素姿态分类与株型符合度</h1>
+</style><header><h1>玉米叶片 · {method_name} 与株型符合度</h1>
 <div>茎叶角 θ · 同株相对投影面积 P · 俯仰熵 H · 相对茎秆着生高度 h · 归一化远端高差 D</div></header><main>
 <div class="card chips"><b>{len(catalog)} 株 / {total} 片叶</b><span>紧缩 {counts['convergent']}</span>
 <span>舒展 {counts['expanded']}</span><span>下垂 {counts['drooping']}</span>
-<span>边界模糊 {ambiguous}</span></div>
+<span>K-means 边界模糊 {ambiguous}</span></div>
 <div class="card"><b>点击植株打开交互视图</b><div class="table-scroll"><table>
-<tr><th>植株</th><th>叶片数</th><th>紧缩</th><th>舒展</th><th>下垂</th><th>边界</th>{idx_headers}</tr>
+<tr><th>植株</th><th>叶片数</th><th>紧缩</th><th>舒展</th><th>下垂</th><th>边界</th><th>中脉缺口</th>{idx_headers}</tr>
 {''.join(index_rows)}</table></div></div>
-<div class="card">标准化后，着生高度权重为 {escape(str(weight))}，归一化远端高差权重为 {escape(str(far_weight))}。<br>
+<div class="card">K-means 标准化后，着生高度权重为 {escape(str(weight))}，归一化远端高差权重为 {escape(str(far_weight))}。<br>
 {report_links}
-</div></main></html>"""
-    index = out_dir / "index.html"
+</div>{_manual_review_card(metadata["unmatched_leaves"], catalog)}{review_table}</main></html>"""
     index.write_text(html, encoding="utf-8")
     print(f"Exported {len(catalog)} plants / {total} leaves -> {index}", flush=True)
     return index
@@ -753,6 +850,8 @@ def show_mpl(scene, args, classifications=None):
             all_xyz.append(v)
         if not args.no_midrib and item["midrib"] is not None:
             ax.plot(*item["midrib"].T, color="#1f2937" if use_class else "#175eb4", linewidth=1.6)
+            for gap in item.get("midrib_gaps", []):
+                ax.plot(*np.asarray(gap).T, color="#dc2626", linewidth=3)
             all_xyz.append(item["midrib"])
 
     xyz = np.vstack(all_xyz)
@@ -780,23 +879,21 @@ def show_mpl(scene, args, classifications=None):
 def main():
     """解析场景和后端选项，启动在线查看器或导出离线与静态结果。"""
     p = argparse.ArgumentParser(description="Interactive 3D visualizer with plant, single-leaf, and pose classification views")
-    p.add_argument("--root", type=Path, default=ROOT / "outputs/maize_v2", help="Modeling output directory")
+    p.add_argument("--run-dir", type=Path, help="读取同一批次下的 models、classes 和 index")
+    p.add_argument("--root", type=Path, help="Modeling output directory")
     p.add_argument(
         "--classification-csv",
         type=Path,
-        default=DEFAULT_CLASSIFICATION_CSV,
         help="Stage E leaf_classifications.csv path (auto-loaded if present)",
     )
     p.add_argument(
         "--index-dir",
         type=Path,
-        default=DEFAULT_INDEX_DIR,
         help="Stage F ideotype index directory (auto-loaded if plant/leaf index CSVs are present)",
     )
     p.add_argument(
         "--color-by",
-        choices=("region", "kmeans"),
-        default="kmeans",
+        choices=("region", *COLOR_MODE_COLUMNS),
         help="Initial 3D leaf coloring mode (falls back to region if classification CSV is absent)",
     )
     p.add_argument(
@@ -821,6 +918,8 @@ def main():
     p.add_argument("--no-midrib", action="store_true")
     p.add_argument("--no-surface", action="store_true")
     args = p.parse_args()
+    args.root, args.classification_csv, args.index_dir = viewer_paths(
+        args.root, args.run_dir, args.classification_csv, args.index_dir, default_root=DEFAULT_ROOT)
 
     if args.list:
         catalog = scan_catalog(args.root)
@@ -831,15 +930,12 @@ def main():
 
     if args.export_viewer:
         export_classification_viewer(
-            args.root, args.classification_csv, args.export_viewer,
+            args.root, args.classification_csv if args.classification_csv.is_file() else None, args.export_viewer,
             default_color_by=args.color_by, index_dir=args.index_dir,
         )
         return
 
-    classifications = load_classifications(args.classification_csv)
-    metadata = load_classification_metadata(args.classification_csv)
-    plant_indices, leaf_indices = load_ideotype_indices(args.index_dir)
-    if args.color_by != "region" and not classifications:
+    if args.model or args.input_root:
         args.color_by = "region"
 
     if args.model:
@@ -852,6 +948,13 @@ def main():
         show_mpl(scene, args) if args.backend == "mpl" else show_plotly_static(scene, args)
         return
 
+    verify_viewer_inputs(args.root, args.classification_csv, args.index_dir)
+    classifications = load_classifications(args.classification_csv)
+    metadata = load_classification_metadata(args.classification_csv, classifications)
+    plant_indices, leaf_indices = load_ideotype_indices(args.index_dir)
+    args.color_by = (args.color_by or metadata["pose_method"]) if classifications else "region"
+    if args.color_by == "lda" and not metadata["has_lda"]:
+        p.error("LDA coloring requires a classification table with LDA predictions")
     if args.backend == "web" and not args.save:
         run_server(
             args.root,

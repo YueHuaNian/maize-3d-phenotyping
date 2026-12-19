@@ -1,12 +1,17 @@
 """串联数据发现、逐株拟合、质量检查与结果导出。
 
 Batch modeling pipeline with empirical prior calibration and export."""
+from dataclasses import asdict
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+import json
 import numpy as np
-from .geometry import build_normal_aligned_frame, clean_leaf_points, extract_midrib, fit_stem_centerline
-from .io import discover, load_pair, write_csv, write_json, write_obj, write_ply
+import scipy
+from .batch import digest, hash_files, model_signature, read_report
+from .geometry import fit_stem_centerline
+from .io import discover, load_pair, sha256_file, write_csv, write_json, write_obj, write_ply
 from .morphology import MaizeShapePrior, calibrate_prior_from_leaves, extract_width_profile, fit_dornbusch_blade
-from .surface import COLORS, REGIONS, ModelConfig, fit_leaf
+from .surface import COLORS, REGIONS, ModelConfig, fit_leaf, geometry_frame, prepare_geometry
 from .viz import ensure_plotly_js, export_index_html, export_leaf_html, export_plant_html, save_static_plot
 
 
@@ -19,7 +24,7 @@ def _load_plant(name, txt, csv_path):
     return plant
 
 
-def calibrate_dataset_prior(pairs):
+def calibrate_dataset_prior(pairs, *, prepared=None, selected_plant=None, selected_leaf=None):
     """从数据集完整叶尖样本标定共享叶形先验。
 
     Calibrate Dornbusch (2011) shape prior from intact-tip leaves in the dataset."""
@@ -33,9 +38,15 @@ def calibrate_dataset_prior(pairs):
             if len(pts) < 800:
                 continue
             nrm = plant.normals[plant.labels == lid] if plant.normals is not None else None
-            pts, nrm = clean_leaf_points(pts, nrm)
-            midrib, l_obs, s_proj, _, _ = extract_midrib(pts, stem)
-            frame = build_normal_aligned_frame(midrib, l_obs, pts, s_proj, normals=nrm)
+            cache = {}
+            seed = ModelConfig.seed
+            pts, _ = prepare_geometry(pts, stem, nrm, cache, seed)
+            key = ("geodesic" if ("geodesic", seed) in cache else "initial", seed)
+            midrib, l_obs, s_proj, _, _ = cache[key]
+            frame = geometry_frame(cache, key)
+            if (prepared is not None and selected_plant in (None, name)
+                    and selected_leaf in (None, lid)):
+                prepared[name, lid] = cache
             _, b_p, _ = frame.evaluate(s_proj)
             lat = np.sum((pts - midrib(s_proj)) * b_p, axis=1)
             prof = extract_width_profile(s_proj, lat, l_obs)
@@ -46,6 +57,32 @@ def calibrate_dataset_prior(pairs):
                 intact_blades.append(blade)
     valid = [b for b in intact_blades if 0.20 < b.xm < 0.55 and 1.2 < b.c1 < 3.2 and 0.65 <= b.form_factor <= 0.82]
     return calibrate_prior_from_leaves(valid), (len(valid) if len(valid) >= 3 else 0)
+
+
+def _dataset_prior(pairs, input_hash, cache_dir, prepared, plant_name, leaf_id):
+    """缓存共享先验参数。点或实现变化时重算，绝不反序列化可执行对象。"""
+    path = None
+    if cache_dir is not None:
+        source = hash_files(Path(__file__).parent, (
+            "geometry.py", "io.py", "morphology.py", "surface.py", "pipeline.py"))
+        key = digest([input_hash, source, np.__version__, scipy.__version__])
+        path = Path(cache_dir) / f"{key}.json"
+        try:
+            saved = read_report(path)
+            if saved and saved["checksum"] == digest([key, saved["prior"], saved["count"]]):
+                return MaizeShapePrior(**saved["prior"]), saved["count"], "hit"
+        except (KeyError, ValueError, TypeError):
+            pass  # 损坏或不完整的条目按未命中处理。
+    prior, count = calibrate_dataset_prior(pairs, prepared=prepared, selected_plant=plant_name,
+                                           selected_leaf=leaf_id)
+    if path is None:
+        return prior, count, "disabled"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"prior": asdict(prior), "count": count, "checksum": digest([key, asdict(prior), count])}
+    with NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+        json.dump(record, tmp)
+    Path(tmp.name).replace(path)
+    return prior, count, "miss"
 
 
 def export_leaf(folder, plant, leaf_id, result):
@@ -88,7 +125,8 @@ def export_plant(folder, plant, stem, results):
     export_plant_html(folder / "whole_plant.html", plant, stem, results)
 
 
-def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_prior=True):
+def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_prior=True,
+        prior_cache_dir=None):
     """发现输入并逐株重建，导出模型、质量报告与结果索引。"""
     cfg = cfg or ModelConfig()
     out = Path(output)
@@ -98,10 +136,32 @@ def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_p
         raise FileNotFoundError(f"No paired TXT/CSV for {plant_name or 'any plant'} under {input_root}")
     if leaf_id is not None and leaf_id <= 0:
         raise ValueError("Leaf IDs must be positive")
-    if calibrate_prior and len(all_pairs) > 1:
-        prior, n_cal = calibrate_dataset_prior(all_pairs)
+    prepared = {}
+    use_prior = calibrate_prior and len(all_pairs) > 1
+    inputs = [(name, sha256_file(txt), sha256_file(csv)) for name, txt, csv in (all_pairs if use_prior else pairs)]
+    input_hash = digest(inputs)
+    previous = read_report(out / "model_manifest.json")
+    if previous and (previous.get("plant"), previous.get("leaf")) != (plant_name, leaf_id):
+        raise ValueError("Reconstruction selection changed. Choose a new output directory.")
+    if previous.get("inputs_sha256") != input_hash and any(out.glob("plant_*/leaves/*_model.npz")):
+        # 旧批次可能多出整株或单叶。在写入第一片叶之前检查，保留原有可用结果。
+        expected = set()
+        for name, txt, csv_path in pairs:
+            labels = _load_plant(name, txt, csv_path).labels
+            for lid in np.unique(labels[labels > 0]):
+                if leaf_id is None or leaf_id == lid:
+                    expected.add(out / f"plant_{name}/leaves/leaf_{lid:02d}_model.npz")
+        if set(out.glob("plant_*/leaves/*_model.npz")) - expected:
+            raise ValueError("Output contains other leaves. Choose a new output directory.")
+    if use_prior:
+        prior, n_cal, cache_status = _dataset_prior(all_pairs, input_hash, prior_cache_dir, prepared,
+                                                    plant_name, leaf_id)
     else:
-        prior, n_cal = MaizeShapePrior(), 0
+        prior, n_cal, cache_status = MaizeShapePrior(), 0, "skipped"
+    manifest = dict(state="running", inputs_sha256=input_hash, config=asdict(cfg),
+                    plant=plant_name, leaf=leaf_id, prior_cache=cache_status,
+                    prepared_leaves=len(prepared), calibrated_from_intact_leaves=n_cal)
+    print(f"Prior cache={cache_status}, reusable geometry={len(prepared)}", flush=True)
     plants, all_traits = [], []
 
     for name, txt, csv_path in pairs:
@@ -111,6 +171,7 @@ def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_p
         leaf_ids = [leaf_id] if leaf_id is not None else sorted(int(x) for x in set(plant.labels) if x > 0)
         if not plants:
             out.mkdir(parents=True, exist_ok=True)
+            write_json(out / "model_manifest.json", manifest)
             ensure_plotly_js(out)
             write_json(out / "species_prior.json", {"calibrated_from_intact_leaves": n_cal, **prior.__dict__})
         folder = out / f"plant_{name}"
@@ -124,7 +185,8 @@ def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_p
             print(f"Modeling {name} leaf {lid}", flush=True)
             pts = plant.xyz[plant.labels == lid]
             nrm = plant.normals[plant.labels == lid] if plant.normals is not None else None
-            res = fit_leaf(pts, stem, normals=nrm, prior=prior, cfg=cfg, leaf_id=lid)
+            res = fit_leaf(pts, stem, normals=nrm, prior=prior, cfg=cfg, leaf_id=lid,
+                           _geometry_cache=prepared.pop((name, lid), None))
             export_leaf(folder / "leaves", plant, lid, res)
             results[lid] = res
             all_traits.append(res["traits"])
@@ -140,10 +202,16 @@ def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_p
         "parameter_observed_length", "parameter_completed_length", "geometry_method",
         "orientation_reversed_fraction", "scan_distance_median", "scan_distance_p95", "quality_passed",
         "surface_support_mean", "tps_training_points", "tip_completion_status",
+        "support_far_area_fraction", "support_review_required", "midrib_gap_fraction", "midrib_review_required",
     ]
     rows = ({**{k: t.get(k) for k in fields}, **t["area_fractions"]} for t in all_traits)
     write_csv(out / "traits.csv", rows, fields)
 
     export_index_html(out / "index.html", plants, all_traits)
+    if len(list(out.glob("plant_*/leaves/leaf_*_model.npz"))) != len(all_traits):
+        raise ValueError("Output contains stale leaves. Choose a new output directory.")
+    manifest.update(state="complete", models_sha256=model_signature(out, check=False),
+                    n_plants=len(plants), n_leaves=len(all_traits))
+    write_json(out / "model_manifest.json", manifest)
     print(f"DONE {out.resolve()} | plants={len(plants)}, leaves={len(all_traits)}, prior_cal={n_cal}", flush=True)
     return out

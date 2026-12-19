@@ -421,6 +421,27 @@ def _aggregate_tps_bins(u, v, h, max_points, rng):
     return uv_med, h_med
 
 
+def prepare_geometry(points, stem, normals, cache, seed, *, axis_only=False):
+    """预处理当前叶片。先验标定和曲面拟合可共用同一观测集的结果。"""
+    if "clean" not in cache:
+        cache["clean"] = clean_leaf_points(points, normals)
+    p, nrm = cache["clean"]
+    if not axis_only and ("initial", seed) not in cache:
+        curves, target = midrib_candidates(p, stem, seed=seed)
+        cache.update({(name, seed): values for name, values in curves.items()})
+        cache["distal", seed] = target
+    return p, nrm
+
+
+def geometry_frame(cache, geometry_key):
+    key = ("frame", geometry_key)
+    if key not in cache:
+        points, normals = cache["clean"]
+        curve, length, s_proj, _, _ = cache[geometry_key]
+        cache[key] = build_normal_aligned_frame(curve, length, points, s_proj, normals=normals)
+    return cache[key]
+
+
 def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
              _stable_geometry=False, _geometry_mode=None, _geometry_cache=None):
     """拟合多个几何坐标候选，经方向和贴合审计选择连续叶面。
@@ -432,13 +453,8 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     # 跨留出划分复用；TPS 密度不应改变确定性几何。
     cache = {} if _geometry_cache is None else _geometry_cache
     # 第一步：欧氏连通簇与 SOR 双阶段去噪。
-    if "clean" not in cache:
-        cache["clean"] = clean_leaf_points(points, normals)
-    p, nrm = cache["clean"]
-    if not _stable_geometry and _geometry_mode != "axis" and ("initial", cfg.seed) not in cache:
-        curves, target = midrib_candidates(p, stem, seed=cfg.seed)
-        cache.update({(name, cfg.seed): values for name, values in curves.items()})
-        cache["distal", cfg.seed] = target
+    p, nrm = prepare_geometry(points, stem, normals, cache, cfg.seed,
+                              axis_only=_stable_geometry or _geometry_mode == "axis")
     if _geometry_mode is None and not _stable_geometry:
         from .quality import assemble_audit, mesh_diagnostics, scan_fit_diagnostics, surface_support_diagnostics
         # 在同一组保留扫描点上比较规则曲面；仅重试
@@ -534,6 +550,7 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
         best["traits"]["quality_passed"] = best["quality"]["passed"]
         best["traits"]["support_far_area_fraction"] = best["quality"]["support"]["far_area_fraction"]
         best["traits"]["support_review_required"] = best["quality"]["support"]["far_area_fraction"] > .05
+        best["traits"]["midrib_review_required"] = best["traits"]["midrib_gap_fraction"] > MIDRIB_GAP_LIMIT
         if not best["quality"]["passed"]:
             raise ValueError(f"Leaf {leaf_id}: selected surface failed the quality checks: {best['quality']}")
         return best
@@ -561,13 +578,10 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
         midrib_0 = BSpline(np.r_[np.zeros(4), np.full(4, length_0)], controls, 3)
         s_proj_0 = project_points_to_curve(p, midrib_0, length_0)
         midrib_lam = 0.0
-    frame_key = ("frame", geometry_key)
     if mode == "linear":
         frame_0 = build_normal_aligned_frame(midrib_0, length_0, p, s_proj_0, normals=nrm)
     else:
-        if frame_key not in cache:
-            cache[frame_key] = build_normal_aligned_frame(midrib_0, length_0, p, s_proj_0, normals=nrm)
-        frame_0 = cache[frame_key]
+        frame_0 = geometry_frame(cache, geometry_key)
 
     if mode == "smoothed":
         samples = np.linspace(0.0, length_0, 80)

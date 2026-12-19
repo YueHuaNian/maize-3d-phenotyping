@@ -1,31 +1,15 @@
-"""阶段 F：衔接五因素分类体系的玉米理想株型结构符合度指数与四项检验。
+"""计算玉米株型、叶形和综合指数，并检验排名稳定性。
 
-Five-factor linked ideotype conformity indices (I_A, I_L, I) and four methodological validations:
-  1. Single-leaf five-factor conformity I_L (0-100):
-     Evaluates (theta, P, H_pit, far_dz_norm) against height-conditioned smart-canopy targets
-     indexed by relative insertion height h = stem_rel_height in [0, 1], with dimensionless
-     far_dz_norm = clip(far_end_height_diff / max(observed_length, 1e-6), -1, 1).
-     Primary leaf weights are fixed equal (0.25, 0.25, 0.25, 0.25).
-  2. Plant architecture conformity I_A (0-100):
-     Equal-weighted combination (1/3, 1/3, 1/3) of three dimensionless canopy sub-indices:
-       - S_env: 25-layer normalized radial envelope R(h)/R_max conformity to a compact-top
-         spindle/tower profile R*(h).
-       - S_light: 5-direction Z-buffer light interception efficiency (0.5 * non-overlap +
-         0.5 * oblique-to-nadir visible area retention).
-       - S_comp: 1 - TV(f_plant, f*) conformity of five-factor pose class fractions
-         (convergent, expanded, drooping) to the pre-specified smart-canopy target f*.
-  3. Composite ideotype conformity index I = alpha * I_A + (1 - alpha) * I_L,
-     with pre-registered equal weight alpha = 0.5.
-  4. Four methodological validations:
-     (1) Monotonicity along synthetic non-ideal -> ideal trajectories;
-     (2) Measurement/occlusion perturbation robustness & quality/review-exclusion comparison;
-     (3) Plant-level bootstrap (independent unit = plant) + within-plant leaf bootstrap & LOLO;
-     (4) Weight, Dirichlet, target-composition, and leave-one-component-out sensitivity.
+叶形指数 I_L 将茎叶角、相对投影面积、俯仰熵和归一化远端高差
+与同一着生高度的参考值比较。先算单叶四项符合度，再按株汇总。
 
-Scientific boundary:
-  All targets, tolerances, and weights are pre-specified geometric ideotype constants rather than
-  yield-calibrated biological optima. Scores measure conformity to the defined smart-canopy
-  reference geometry and must not be interpreted as yield, photosynthetic rate, or leaf age.
+株型指数 I_A 等权汇总冠层包络、几何受光和叶姿组成。包络默认分 25 层，
+受光优先读取 46 方向加权结果，旧表缺少这些字段时使用顶视和四个斜视方向。
+组成项按 pose_class 统计紧缩、舒展、下垂三类占比，旧表沿用 cluster_kmeans。
+
+综合指数 I = alpha * I_A + (1 - alpha) * I_L，默认 alpha = 0.5。
+验证包括合成轨迹单调性、配对测量扰动、植株与株内叶片重抽样、权重敏感性。
+逐叶留一时只更新类别组成和叶形均值，保留原包络与受光量。
 """
 from __future__ import annotations
 
@@ -35,9 +19,10 @@ import numpy as np
 from scipy.stats import kendalltau, spearmanr
 
 from .classification import CLASS_NAMES
+from .pose_validation import RankTrials
 
 
-INDEX_SCHEMA_VERSION = "five_factor_ideotype_index_v1"
+INDEX_SCHEMA_VERSION = "ideotype_index_v2"
 
 DEFAULT_ALPHA = 0.5
 
@@ -79,7 +64,7 @@ DEFAULT_ARCH_TARGETS = {
     # 5 方向受光：顶视非互遮率与斜射光保持率等权
     "light_non_overlap_weight": 0.5,
     "light_slant_weight": 0.5,
-    # 五因素三类比例目标（紧缩 / 舒展 / 下垂）：上紧、中展为主、下垂受控
+    # 两种分类共用的整株目标占比，依次为紧缩、舒展和下垂。
     "target_class_fractions": {
         "convergent": 0.20,
         "expanded": 0.60,
@@ -175,7 +160,7 @@ def normalize_far_height_diff(far_end_height_diff, observed_length):
 
 
 def score_single_leaf(row, leaf_targets=None, leaf_weights=None):
-    """计算单叶五因素理想符合度 I_L（0-100）及四项分值。"""
+    """按相对着生高度确定参考值，计算单叶符合度 I_L（0–100）及四项分值。"""
     cfg = {**DEFAULT_LEAF_TARGETS, **(leaf_targets or {})}
     w = _normalize_weight_dict(leaf_weights or DEFAULT_LEAF_WEIGHTS, ("s_angle", "s_proj", "s_entropy", "s_far_dz"))
 
@@ -205,6 +190,7 @@ def score_single_leaf(row, leaf_targets=None, leaf_weights=None):
         "plant_id": str(row.get("plant_id", "")),
         "leaf_id": int(row.get("leaf_id", 0)),
         "cluster_kmeans": str(row.get("cluster_kmeans", "")),
+        "pose_class": row.get("pose_class") or row.get("cluster_kmeans", ""),
         "relative_height": h,
         "stem_leaf_angle_deg": theta,
         "rel_projected_area": proj,
@@ -215,6 +201,8 @@ def score_single_leaf(row, leaf_targets=None, leaf_weights=None):
         "surface_area": _safe_float(row.get("surface_area")),
         "quality_weight": _safe_float(row.get("quality_weight"), 1.0),
         "support_review_required": _safe_bool(row.get("support_review_required", False)),
+        "midrib_review_required": (_safe_bool(row["midrib_review_required"])
+                                   if row.get("midrib_review_required") not in (None, "") else None),
         "theta_target_deg": targets["theta_target_deg"],
         "proj_target": targets["proj_target"],
         "entropy_target": targets["entropy_target"],
@@ -228,7 +216,7 @@ def score_single_leaf(row, leaf_targets=None, leaf_weights=None):
 
 
 def compute_leaf_ideotype_scores(leaf_rows, leaf_targets=None, leaf_weights=None):
-    """批量计算全部叶片的五因素理想符合度记录。"""
+    """批量计算全部叶片的符合度，保留输入行序和类别。"""
     return [score_single_leaf(r, leaf_targets=leaf_targets, leaf_weights=leaf_weights) for r in leaf_rows]
 
 
@@ -302,7 +290,7 @@ def score_plant_light(plant_row, arch_targets=None):
 
 
 def score_plant_composition(class_labels, arch_targets=None):
-    """基于五因素三类叶姿比例计算与智能冠层目标比例的符合度 S_comp = 1 - TV(f, f*)。"""
+    """用三类叶姿的实际占比与目标占比计算组成得分 S_comp = 1 - TV(f, f*)。"""
     cfg = {**DEFAULT_ARCH_TARGETS, **(arch_targets or {})}
     target_map = _normalize_weight_dict(cfg["target_class_fractions"], CLASS_NAMES)
     n = len(class_labels)
@@ -344,6 +332,12 @@ def _composite_index(ia, il, alpha):
     return alpha * ia + (1.0 - alpha) * il
 
 
+def _architecture_index(envelope, light, composition, weights):
+    return 100.0 * (weights["s_envelope"] * envelope
+                    + weights["s_light"] * light
+                    + weights["s_composition"] * composition)
+
+
 def compute_plant_ideotype_scores(
     plant_rows,
     envelope_rows,
@@ -374,13 +368,11 @@ def compute_plant_ideotype_scores(
         pleaves = leaves_by_plant.get(pid, [])
         env_res = score_plant_envelope(env_by_plant.get(pid, []), arch_targets=arch_targets)
         light_res = score_plant_light(prow, arch_targets=arch_targets)
-        comp_res = score_plant_composition([l["cluster_kmeans"] for l in pleaves], arch_targets=arch_targets)
+        comp_res = score_plant_composition([l.get("pose_class") or l["cluster_kmeans"] for l in pleaves],
+                                           arch_targets=arch_targets)
 
-        ia = 100.0 * (
-            w_arch["s_envelope"] * env_res["s_envelope"]
-            + w_arch["s_light"] * light_res["s_light"]
-            + w_arch["s_composition"] * comp_res["s_composition"]
-        )
+        ia = _architecture_index(env_res["s_envelope"], light_res["s_light"],
+                                 comp_res["s_composition"], w_arch)
 
         il_vals = [l["leaf_index_il"] for l in pleaves]
         area_w = [max(l["surface_area"], 0.0) for l in pleaves]
@@ -395,6 +387,9 @@ def compute_plant_ideotype_scores(
             "plant_id": pid,
             "leaf_count": len(pleaves),
             "support_review_leaf_count": sum(1 for l in pleaves if l["support_review_required"]),
+            "midrib_review_leaf_count": (sum(bool(l["midrib_review_required"]) for l in pleaves)
+                                         if all(l.get("midrib_review_required") is not None for l in pleaves)
+                                         else None),
             "composite_index_i": float(comp_i),
             "arch_index_ia": float(ia),
             "leaf_index_il": float(il_active),
@@ -419,10 +414,17 @@ def compute_plant_ideotype_scores(
         })
 
     # 按综合指数降序编排排名（并列时按 plant_id 确定性排序）
-    order = sorted(range(len(results)), key=lambda idx: (-results[idx]["composite_index_i"], results[idx]["plant_id"]))
-    for rank_num, idx in enumerate(order, start=1):
-        results[idx]["rank"] = rank_num
+    ranks = _ranks([r["composite_index_i"] for r in results], [r["plant_id"] for r in results])
+    for row, rank in zip(results, ranks):
+        row["rank"] = rank
     return results
+
+
+def _ranks(scores, plant_ids):
+    ranks = [0] * len(scores)
+    for rank, idx in enumerate(sorted(range(len(scores)), key=lambda i: (-scores[i], plant_ids[i])), 1):
+        ranks[idx] = rank
+    return ranks
 
 
 def _safe_rank_correlation(a, b, statistic):
@@ -594,8 +596,9 @@ def run_perturbation_validation(
     perturbation_scales=None,
     n_trials=200,
     seed=2026,
+    reclassifiers=None,
 ):
-    """检验二（扰动鲁棒性）：模拟测量/遮挡误差蒙特卡洛扰动，并对比质量加权、面积加权及剔除 20 片待查叶的排序一致性。"""
+    """用相同的测量误差比较固定标签、重新判类、重新拟合后的分数与名次。"""
     scales = {**DEFAULT_PERTURBATION_SCALES, **(perturbation_scales or {})}
     base_leaves = compute_leaf_ideotype_scores(leaf_rows, leaf_targets=leaf_targets, leaf_weights=leaf_weights)
     base_plants = compute_plant_ideotype_scores(
@@ -607,6 +610,14 @@ def run_perturbation_validation(
     rng = np.random.default_rng(int(seed))
     rhos_i, taus_i, rhos_ia, rhos_il = [], [], [], []
     max_abs_diffs_i, top3_overlaps = [], []
+    predictors = reclassifiers or {}
+    trials = {mode: RankTrials(base_plants, base_leaves) for mode in ("fixed", *predictors)}
+    original = np.array([CLASS_NAMES.index(r["pose_class"]) for r in base_leaves]) if predictors else None
+    groups = defaultdict(list)
+    for i, row in enumerate(base_leaves):
+        groups[row["plant_id"]].append(i)
+    w_arch = _normalize_weight_dict(arch_weights or DEFAULT_ARCH_WEIGHTS,
+                                    ("s_envelope", "s_light", "s_composition"))
 
     for _ in range(int(n_trials)):
         pert_leaves = []
@@ -654,6 +665,22 @@ def run_perturbation_validation(
         rhos_il.append(safe_spearman(base_il, cur_il))
         max_abs_diffs_i.append(float(np.max(np.abs(cur_i - base_i))))
         top3_overlaps.append(_topk_overlap(base_i, cur_i, pids, k=3, largest=True))
+        trials["fixed"].add([p["rank"] for p in scored_p], rhos_i[-1])
+        for mode, predict in predictors.items():
+            labels = np.asarray(predict(scored_l))
+            if labels.shape != original.shape or not np.isin(labels, [0, 1, 2]).all():
+                raise ValueError(f"Invalid class predictions for {mode}")
+            changed = labels != original
+            # 判类只改变类别占比。包络、受光和单叶得分沿用同一次扰动的结果。
+            scores = cur_i.copy()
+            for i, plant in enumerate(scored_p):
+                ids = groups[plant["plant_id"]]
+                if not changed[ids].any():
+                    continue
+                comp = score_plant_composition([CLASS_NAMES[labels[j]] for j in ids], arch_targets)
+                ia = _architecture_index(plant["s_envelope"], plant["s_light"], comp["s_composition"], w_arch)
+                scores[i] = _composite_index(ia, cur_il[i], alpha)
+            trials[mode].add(_ranks(scores, pids), safe_spearman(base_i, scores), changed)
 
     # 聚合与质量复查稳健性对照：面积加权、质量加权、剔除 >5% 支撑待查叶
     def compare_structure(plants):
@@ -674,32 +701,32 @@ def run_perturbation_validation(
         )
         structural_comparisons[f"aggregation_{agg}"] = compare_structure(alt_p)
 
-    # 剔除 support_review_required=True 的待查叶（若某株全被剔除则保留原叶以避免空株）
+    # 若某株全被剔除则保留原叶，避免空株。
     by_plant = defaultdict(list)
     for row in base_leaves:
         by_plant[row["plant_id"]].append(row)
-    filtered_leaves = []
-    excluded_count = 0
-    for pid, rows in by_plant.items():
-        kept = [r for r in rows if not r["support_review_required"]]
-        if kept:
-            filtered_leaves.extend(kept)
-            excluded_count += len(rows) - len(kept)
-        else:
-            filtered_leaves.extend(rows)
-    filt_p = compute_plant_ideotype_scores(
-        plant_rows, envelope_rows, filtered_leaves, arch_targets=arch_targets, arch_weights=arch_weights, alpha=alpha
-    )
-    structural_comparisons["exclude_support_review_leaves"] = {
-        "excluded_leaves": int(excluded_count),
-        "retained_leaves": len(filtered_leaves),
-        **compare_structure(filt_p),
-    }
+    exclusions = {"exclude_support_review_leaves": ("support_review_required",)}
+    if all(r["midrib_review_required"] is not None for r in base_leaves):
+        exclusions["exclude_geometry_review_leaves"] = ("support_review_required", "midrib_review_required")
+    for name, flags in exclusions.items():
+        filtered_leaves = []
+        for rows in by_plant.values():
+            kept = [r for r in rows if not any(r[f] for f in flags)]
+            filtered_leaves.extend(kept or rows)
+        filt_p = compute_plant_ideotype_scores(
+            plant_rows, envelope_rows, filtered_leaves, arch_targets=arch_targets, arch_weights=arch_weights, alpha=alpha
+        )
+        structural_comparisons[name] = {
+            "excluded_leaves": len(base_leaves) - len(filtered_leaves),
+            "retained_leaves": len(filtered_leaves),
+            **compare_structure(filt_p),
+        }
 
     return {
         "n_trials": int(n_trials),
         "seed": int(seed),
         "perturbation_scales": scales,
+        "rank_scenarios": {name: trial.summary() for name, trial in trials.items()},
         "monte_carlo": {
             "spearman_i_median": float(np.median(rhos_i)),
             "spearman_i_q25": float(np.quantile(rhos_i, 0.25)),
@@ -795,6 +822,7 @@ def run_bootstrap_validation(
 
     # 3. 逐叶留一（Leave-One-Leaf-Out）确定性敏感性
     lolo_rhos_i, lolo_max_shifts = [], []
+    influence = {}
     for drop_idx in range(len(base_leaves)):
         target_pid = base_leaves[drop_idx]["plant_id"]
         if len(leaves_by_plant[target_pid]) <= 1:
@@ -806,6 +834,11 @@ def run_bootstrap_validation(
         cur_i = np.array([p["composite_index_i"] for p in lp], dtype=float)
         lolo_rhos_i.append(safe_spearman(base_i, cur_i))
         lolo_max_shifts.append(float(np.max(np.abs(cur_i - base_i))))
+        idx = pids.index(target_pid)
+        shift = float(cur_i[idx] - base_i[idx])
+        if target_pid not in influence or abs(shift) > abs(influence[target_pid]["score_delta"]):
+            influence[target_pid] = {"leaf_id": int(base_leaves[drop_idx]["leaf_id"]),
+                                     "score_delta": shift, "rank_without_leaf": lp[idx]["rank"]}
 
     def ci95(arr):
         """返回 2.5% 与 97.5% 分位区间。"""
@@ -814,7 +847,7 @@ def run_bootstrap_validation(
     return {
         "n_boot": int(n_boot),
         "seed": int(seed),
-        "independent_unit": "plant (n=14); leaves are nested within plants",
+        "independent_unit": f"plant (n={n_plants}); leaves are nested within plants",
         "plant_level_bootstrap": {
             "mean_i_ci95": ci95(boot_mean_i),
             "median_i_ci95": ci95(boot_med_i),
@@ -833,6 +866,7 @@ def run_bootstrap_validation(
             "per_plant_rank_ci95": {pid: ci95(plant_rank_samples[pid]) for pid in pids},
         },
         "leave_one_leaf_out": {
+            "most_influential_leaf": influence,
             "n_cases": len(lolo_rhos_i),
             "spearman_i_min": float(np.min(lolo_rhos_i)) if lolo_rhos_i else 1.0,
             "spearman_i_median": float(np.median(lolo_rhos_i)) if lolo_rhos_i else 1.0,

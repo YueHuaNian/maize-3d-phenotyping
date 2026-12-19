@@ -6,16 +6,22 @@
 
 ## 从哪个文件开始
 
-| 要回答的问题 | 默认结果文件 | 用什么定位 |
+下表以[快速开始](../README.md#快速开始)中的 `outputs/run_a/` 为起点。使用旧目录时可查[默认路径对照表](../scripts/README.md#省略路径参数时)。
+
+| 要回答的问题 | 批次内的文件 | 用什么定位 |
 |---|---|---|
-| 这片叶的原始几何测量是多少 | `outputs/phenotypes_v2/leaf_traits.csv` | `plant_id` 和 `leaf_id` |
-| 它为什么被划到这个类别 | `outputs/classification_v2/leaf_classifications.csv` | 同一组双键 |
-| 它离当前叶位的目标有多远 | `outputs/index_v2/leaf_ideotype_index.csv` | 同一组双键 |
-| 这株玉米的叶面积和遮挡如何 | `outputs/phenotypes_v2/plant_traits.csv` | `plant_id` |
-| 冠层在哪个高度最宽 | `outputs/phenotypes_v2/plant_envelopes.csv` | `plant_id` 和 `bin_index` |
-| 最终名次由哪些分项决定 | `outputs/index_v2/plant_ideotype_index.csv` | `plant_id`，按 `rank` 升序查看 |
+| 这片叶的几何测量是多少 | `traits/leaf_traits.csv` | `plant_id` 和 `leaf_id` |
+| 它为什么被划到这个类别 | `classes/leaf_classifications.csv` | 植株号、叶号和分类方法 |
+| 它离当前叶位的目标有多远 | `index/leaf_ideotype_index.csv` | 同一植株号和叶号 |
+| 这株玉米的叶面积和遮挡如何 | `traits/plant_traits.csv` | `plant_id` |
+| 冠层在哪个高度最宽 | `traits/plant_envelopes.csv` | `plant_id` 和 `bin_index` |
+| 最终名次由哪些分项决定 | `index/plant_ideotype_index.csv` | `plant_id`，按 `rank` 升序查看 |
+| 哪些叶片优先查看 | `index/leaf_review.csv` | 看换类频率和 `review_reasons`，再打开查看器中的对应叶片 |
+| 两种模型与人工标注是否一致 | `classes/classification_report.json` | 提供标签后查看 `manual_comparison` 和 `paired_holdout` |
 
 用同批结果做关联。叶号从每株内部独立编号，`1-1-2` 的第 1 片叶和 `1-2-1` 的第 1 片叶是两个样本。长度沿用输入单位，面积用其平方，角度用度，覆盖率和类别占比以 0–1 存储。
+
+比较两次评分时先确认 `pose_method`。按[两种分类的运行示例](../scripts/README.md#按株训练和复用分类模型)，`run_a/index/` 使用 K-means，`run_a/lda/index/` 使用 LDA。两组共用 `run_a/traits/`。查看器切换着色时，评分仍采用该批次记录的分类。
 
 ## 先读单叶
 
@@ -88,10 +94,12 @@
 | `support_far_area_fraction` | 在全部叶面上，离扫描点超过复核距离的面积比例 |
 | `quality_passed` | 局部方向、网格和扫描贴合检查是否同时通过 |
 | `support_review_required` | 远离扫描点的面积比例是否超过 5% |
+| `midrib_gap_fraction` | 中脉连续缺少扫描支撑的最长一段占观测段弧长的比例 |
+| `midrib_review_required` | 上述比例是否超过 5%，旧记录的空值表示缺少这项测量 |
 
 前三项使用同一套区域标记，正常情况下相加约为 1。`support_far_area_fraction` 使用另一条距离阈值和三角形中心，不能直接拿插值比例加外推比例替代。具体算法见[质量判定](method-basis.md#四边界和质量怎样判定)。
 
-本批 90 片叶都通过几何检查，其中 22 片带有支撑复核标记。**默认评分保留这些叶片。** 复核时在查看器切换观测区和完整叶面，优先看缺边、截尖和茎秆附近。还可比较整株表中的等权、面积加权、质量加权得分。
+本批 90 片叶都通过几何检查，其中 22 片触发叶面支撑标记，18 片触发中脉标记，15 片两项都触发。中脉检查补出了 `2-1-2` 叶 10、`2-2-2` 叶 4、`2-4-2` 叶 5。**默认评分保留全部 90 片叶。** 在查看器按“中脉缺口”筛选，勾选点云和中脉，检查红线经过的区段。旧模型若只保存了缺口比例，可读到数值，缺少区段坐标时不会画红线。
 
 如果中脉在叶尖附近突然折返，在查看器里同时显示点云和中脉，再打开单叶目录中的两个文件。
 
@@ -105,9 +113,31 @@
 1. `cluster_raw_kmeans` 给出最近原型的类别。
 2. `cluster_kmeans` 给出规则判定后的最终类别。`semantic_reassigned` 为真表示两者不同。例如顶部叶片面积过大，即使靠近紧缩原型，也会落入舒展型。
 3. `distance_ratio_r` 为最近距离与第二近距离之比。超过 0.80 时 `ambiguous_r080` 为真，适合优先查看。这个复核标记和最终类别判定用的 2/3 阈值用途不同。
-4. `cluster_kmeans_lopo_oof` 给出整株被留出时的预测，`lopo_switched` 标明其与全量判定是否不同。`cluster_without_height` 与 `changed_by_height` 记录去掉高度特征时的对照。
+4. `cluster_kmeans_lopo_oof` 给出整株被留出时的预测，`lopo_switched` 标明其与全量判定是否不同。`endpoint_sensitive` 检查紧缩和下垂候选所需的距离优势。保持原型不变，把判定阈值分别设为 0.5、0.6、2/3、0.7 和 0.8，任一次与默认判定不同就标记该叶。
+5. `changed_by_height_weight` 只把高度距离权重置零，保留同株顶部规则和远端高差。本批有 6 片换类。旧列 `cluster_without_height` 和 `changed_by_height` 比较的是角度、投影面积、熵三因素的原型聚类，还同时去掉了远端高差和端点规则。
 
-`classification_report.json` 的 `primary_metrics` 反映本批聚类表现和留株稳定性。与人工标注的匹配程度要看[人工标签对照](../README.md#哪些叶片最容易产生分歧)。四因素 LDA 保存在独立监督实验中，默认评分继续读取 `cluster_kmeans`。
+`classification_report.json` 的 `primary_metrics` 反映 K-means 聚类表现和留株稳定性。提供人工标注后，`manual_comparison` 汇总两种方法各自的整株留出预测与人工标签的[对照结果](../README.md#监督学习与按株留一验证)。
+
+想知道两种方法在哪些叶片上都与人工标注不同，可查 `paired_holdout.unmatched_leaves`，或打开离线总览里的“人工标注对照”。这里将同一片叶的 `cluster_kmeans_lopo_oof` 和 `cluster_lda` 分别与人工标注比较，两个预测都来自留出这株玉米的模型。当前有 7 片叶两法均与人工标注不同，其中 4 片未触发默认评分的自动复核条件。
+
+分类表用 `pose_method` 和 `pose_class` 标明实际选择的方法和类别。四因素收缩 LDA 的结果在 `cluster_lda`。已标注株使用留出预测（`lda_prediction=held_out`），新编号植株使用全量模型（`full`）。`lda_lopo_switched` 比较留出预测与全量回代。`classifier_disagreement` 比较默认 K-means 判定和 LDA 预测，当前数据共 20 片不同。
+
+### 怎样排出复核顺序
+
+先用 `leaf_review.csv` 看自动复核原因，再看人工标注对照。同一片叶可以有多个原因，在自动清单里只占一行。下面是[本批数据](validation/pose_2026-12-18.json)在不同步骤得到的数量。
+
+| 复核范围 | 标记条件 | 本批叶片数 |
+|---|---|---:|
+| 几何支撑 | 叶面远离扫描点的面积比例或中脉最长缺口比例超过对应阈值 | 25 |
+| 分类对照 | 原型距离接近、端点判定阈值敏感、留株换类或两法分歧，见 `classification_review_required` | 34 |
+| 自动清单 | 几何或分类触发复核，或在 200 组扰动中至少有一次因重新判类或重拟合而改变类别 | K-means 评分 52，LDA 评分 55 |
+| 人工标注对照 | 两种整株留出预测均与人工标注不同，单独列在查看器总览 | 7 |
+
+表中两套评分都提供了人工标签。若按快速开始只运行 K-means，缺少两法分歧与 LDA 留株换类两项，本批分类标记 24 片，自动清单 48 片。评分依然使用全部 90 片叶。
+
+复核时可先看排名靠前植株的 `most_influential_leaf`。再按 `class_switch_rate` 查看固定模型下经常换类的叶片，用 `refit_switch_rate` 对照重新拟合后的结果。0 表示本轮未发生换类，空值表示没有运行这一组试验。
+
+以 `2-4-2` 叶 5 为例，最长中脉缺口占 5.76%，叶面远离扫描点的面积占 3.18%。K-means 整批拟合和整株留出都将它判为下垂，LDA 留出预测和人工标注均为舒展。默认评分的 200 次扰动中，固定模型换类频率为 46.0%，重拟合后为 31.5%。复核时可先看中脉走向和扫描支撑，再比较换类前后的类别组成。各项自动复核标记和数值保存在 `leaf_ideotype_index.csv`。
 
 ## 怎样解释整株排名
 
@@ -135,5 +165,11 @@
 | `perturbation` | 测量扰动、改变聚合方式或剔除待复核叶后，名次变化多大 |
 | `bootstrap` | 重抽植株、株内重抽叶片或逐片删去时，哪些名次较稳定 |
 | `sensitivity` | 株型权重、子项权重、参考类别比例和分项消融对排名有什么影响 |
+
+`perturbation.rank_scenarios` 分开记录固定标签（`fixed`）、固定模型重判（`reclassify`）和重新拟合（`refit`）。旧字段 `monte_carlo` 沿用固定标签口径。只有独立分类表而缺少模型报告时，程序只计算固定标签对照。
+
+逐株评分表的 `rank_scenario` 指出名次统计采用哪组试验，优先使用 `reclassify`。`rank_p025` 和 `rank_p975` 是每株名次的 2.5% 与 97.5% 分位数，取最近的实际名次。`top1_frequency` 和 `top3_frequency` 给出本次模拟中排名第一、进入前三的频率。它们和植株重抽样的入选频率分别保存在不同的结果中。
+
+`most_influential_leaf` 是逐叶留一时引起本株综合分绝对变化最大的叶号。`score_delta_without_leaf` 等于移去这片叶后的分数减去原分数，`rank_without_leaf` 为对应名次。这个对照固定包络和几何受光，只重算剩余叶片的平均分和类别组成。只有一片叶的植株不做逐叶留一。
 
 用这些表做跨批比较时，先核对输入单位、叶片覆盖、分类原型、评分参数和采样分辨率。单株相对面积依赖同株的最大值，分类边界依赖拟合所用的全批样本。若只改变一项设置，要让其余输入保持一致，并保存对应报告。

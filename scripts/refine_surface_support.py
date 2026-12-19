@@ -24,14 +24,15 @@ sys.pycache_prefix = str(ROOT / ".cache" / "python")
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".vendor")]
 import numpy as np
 from scipy.spatial import cKDTree, Delaunay
-from maize_leaf.geometry import clean_leaf_points, project_points_to_curve
+from maize_leaf.batch import model_signature, recorded_path
+from maize_leaf.geometry import MIDRIB_GAP_LIMIT, clean_leaf_points, project_points_to_curve
 from maize_leaf.io import read_ply, sha256_file, write_csv, write_ply, write_obj, write_json
 from maize_leaf.surface import MaizeLeafModel, COLORS, REGIONS, restrict_to_scan_support, triangle_areas
 from maize_leaf.quality import audit_model
 
 
 def finalize_output(output):
-    """汇总导出整株拼接网格（PLY/OBJ），并将旧版 HTML 入口重定向到共用三维查看器。"""
+    """拼接整株网格，旧版 HTML 入口只跳转到本次修正后的三维模型。"""
     for plant_dir in sorted(Path(output).glob("plant_*")):
         vertices, faces, regions, face_regions, ids = [], [], [], [], []
         offset = 0
@@ -46,7 +47,7 @@ def finalize_output(output):
             ids.append(np.full(len(v), leaf))
             offset += len(v)
             (path.parent / f"leaf_{leaf:02d}_visualization.html").write_text(
-                f'<meta charset="utf-8"><meta http-equiv="refresh" content="0;url=../../../classification_v2/viewer/plant_{plant}.html?leaf={leaf}">', encoding="utf-8")
+                f'<meta charset="utf-8"><meta http-equiv="refresh" content="0;url=../../viewer/plant_{plant}.html?leaf={leaf}">', encoding="utf-8")
         if not vertices:
             continue
         vertices, faces = np.vstack(vertices), np.vstack(faces)
@@ -54,8 +55,8 @@ def finalize_output(output):
         write_ply(plant_dir / "whole_plant_mesh.ply", vertices, faces, COLORS[regions], regions, face_regions, np.concatenate(ids))
         write_obj(plant_dir / "whole_plant_mesh.obj", vertices, faces, face_regions, REGIONS, COLORS)
         (plant_dir / "whole_plant.html").write_text(
-            f'<meta charset="utf-8"><meta http-equiv="refresh" content="0;url=../../classification_v2/viewer/plant_{plant}.html">', encoding="utf-8")
-    (Path(output) / "index.html").write_text('<meta charset="utf-8"><meta http-equiv="refresh" content="0;url=../classification_v2/viewer/index.html">', encoding="utf-8")
+            f'<meta charset="utf-8"><meta http-equiv="refresh" content="0;url=../viewer/plant_{plant}.html">', encoding="utf-8")
+    (Path(output) / "index.html").write_text('<meta charset="utf-8"><meta http-equiv="refresh" content="0;url=viewer/index.html">', encoding="utf-8")
 
 
 def export_supported_leaf(source, target, plant, leaf):
@@ -103,6 +104,8 @@ def export_supported_leaf(source, target, plant, leaf):
               "surface_support_mean": after["support"]["mean"], "quality_passed": after["passed"],
               "support_far_area_fraction": after["support"]["far_area_fraction"],
               "support_review_required": bool(after["support"]["far_area_fraction"] > .05),
+              "midrib_gap_fraction": after["support"]["midrib_gap_fraction"],
+              "midrib_review_required": after["support"]["midrib_gap_fraction"] > MIDRIB_GAP_LIMIT,
               "support_radius": support_radius, "support_policy": policy,
               "tip_completion_status": "unobserved_extension_withheld" if model.open_tip else "observed_terminal",
               "baseline_model_sha256": sha256_file(path)}
@@ -135,7 +138,9 @@ def main():
         raise FileExistsError("Use a new output directory to preserve prior experiments")
     selected = set(args.leaf_key or [])
     records, traits = [], []
+    manifest = {"state": "running", "source_models_sha256": model_signature(args.source)}
     args.output.mkdir(parents=True)
+    write_json(args.output / "model_manifest.json", manifest)
     for plant_dir in sorted(args.source.glob("plant_*")):
         plant = plant_dir.name.removeprefix("plant_")
         for model in sorted((plant_dir / "leaves").glob("leaf_*_model.npz")):
@@ -152,12 +157,17 @@ def main():
             traits.append(leaf_traits)
             print(f"{plant}/L{leaf}: far area {record['before']['support']['far_area_fraction']:.3f} -> "
                   f"{record['after']['support']['far_area_fraction']:.3f}; area {record['area_before']:.4f} -> {record['area_after']:.4f}", flush=True)
-            write_json(args.output / "support_audit.json", {"source": os.path.relpath(args.source, ROOT).replace("\\", "/"), "records": records})
+            write_json(args.output / "support_audit.json", {"source": recorded_path(args.source, ROOT), "records": records})
     if not records:
         raise ValueError("No matching leaves")
     finalize_output(args.output)
     flat = [{**{k: v for k, v in t.items() if not isinstance(v, (dict, list))}, **t["area_fractions"]} for t in traits]
     write_csv(args.output / "traits.csv", flat, sorted(set().union(*(r.keys() for r in flat))))
+    manifest.update(state="complete", models_sha256=model_signature(args.output, check=False),
+                    n_plants=len({r["plant"] for r in records}), n_leaves=len(records))
+    write_json(args.output / "model_manifest.json", manifest)
+    from visualize import export_classification_viewer
+    export_classification_viewer(args.output, None, args.output / "viewer")
     print(f"Exported {len(records)} supported models to {args.output}", flush=True)
 
 

@@ -370,10 +370,14 @@ def midrib_support(xyz, tree, spacing):
     edges = np.diff(np.r_[False, distances > threshold, False].astype(int))
     starts = np.flatnonzero(edges == 1)
     ends = np.flatnonzero(edges == -1) - 1
-    gap = np.max(arc[ends] - arc[starts], initial=0.)
+    fractions = (arc[ends] - arc[starts]) / max(arc[-1], 1e-12)
+    # 保存连续缺口的端点坐标，查看器无需重新读点云、建树或推算曲线参数。
+    gaps = [xyz[a:b+1].tolist() for a, b, frac in zip(starts, ends, fractions)
+            if frac > MIDRIB_GAP_LIMIT]
     return {"midrib_distance_threshold": float(threshold),
             "midrib_max_distance": float(distances.max()),
-            "midrib_gap_fraction": float(gap / max(arc[-1], 1e-12))}
+            "midrib_gap_fraction": float(np.max(fractions, initial=0.)),
+            "midrib_gaps_xyz": gaps}
 
 
 def _geodesic_alternative(points, stem, curve, length, max_graph_points, seed):

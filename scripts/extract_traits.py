@@ -32,6 +32,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".vendor")]
 import numpy as np
 from scipy.stats import spearmanr
 
+from maize_leaf.batch import hash_files, model_signature, stage_path
 from maize_leaf.io import sha256_file, write_csv, write_json
 from maize_leaf.traits import (
     LIGHT_DIRECTIONS,
@@ -75,8 +76,9 @@ def main():
     # 解析命令行参数（默认只读 outputs/maize_v2，写入 outputs/phenotypes_v2）
     """读取冻结模型并导出逐叶表型、整株表型和窗口敏感性结果。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--models-root", type=Path, default=ROOT / "outputs/maize_v2", help="阶段 1 重建模型根目录")
-    parser.add_argument("--output", type=Path, default=ROOT / "outputs/phenotypes_v2", help="表型 CSV 与元数据输出目录")
+    parser.add_argument("--run-dir", type=Path, help="批次目录，从 models 读取并写入 traits")
+    parser.add_argument("--models-root", type=Path, help="阶段 1 重建模型根目录")
+    parser.add_argument("--output", type=Path, help="表型 CSV 与元数据输出目录")
     parser.add_argument("--no-entropy", action="store_true", help="关闭俯仰角与法向信息熵计算")
     parser.add_argument("--margin-trim", type=float, default=0.05, help="曲率积分时单侧剔除的横向边缘比例")
     parser.add_argument("--basal-span-frac", type=float, default=0.15, help="计算茎叶角的叶基纵向跨度占观测长度的比例（默认 0.15）")
@@ -86,6 +88,8 @@ def main():
     parser.add_argument("--envelope-bins", type=int, default=25, help="冠层径向包络 R(h) 的高度分箱数")
     parser.add_argument("--skip-sensitivity", action="store_true", help="跳过侧缘裁切与基部跨度敏感性诊断以加速运行")
     args = parser.parse_args()
+    args.models_root = stage_path(args.run_dir, args.models_root, "models", ROOT / "outputs/maize_v2")
+    args.output = stage_path(args.run_dir, args.output, "traits", ROOT / "outputs/phenotypes_v2")
     if not 0.0 < args.basal_span_frac <= 1.0:
         parser.error("--basal-span-frac must be in (0, 1]")
     if not 0.0 <= args.margin_trim < 0.5:
@@ -94,6 +98,7 @@ def main():
         parser.error("Envelope bin count and raster resolutions must be positive")
 
     t0 = time.time()
+    models_hash = model_signature(args.models_root)
     plant_dirs = sorted(p for p in args.models_root.glob("plant_*") if p.is_dir())
     if not plant_dirs:
         raise FileNotFoundError(f"No plant_* folders found under {args.models_root}")
@@ -177,6 +182,8 @@ def main():
 
     meta = {
         "models_root": str(args.models_root),
+        "models_sha256": models_hash,
+        "output_sha256": hash_files(args.output, ("leaf_traits.csv", "plant_traits.csv", "plant_envelopes.csv")),
         "n_plants": len(all_plants),
         "n_leaves": len(all_leaves),
         "distance_units": "input coordinate units (dimensionless ratios/angles/K_mid/Willmore/entropy are scale-invariant)",

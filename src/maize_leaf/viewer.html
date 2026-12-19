@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>玉米叶片 · 五因素姿态分类</title>
+<title>玉米叶片 · 姿态分类与复核</title>
 <script src="__PLOTLY_SRC__"></script>
 <style>
 /* 页面布局与窄屏适配；图层显隐由脚本控制。 */
@@ -20,12 +20,12 @@ aside{width:390px;flex-shrink:0;padding:15px;overflow:auto;border-left:1px solid
 .legend{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px}.dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px}
 .counts{display:flex;gap:8px;justify-content:space-between;font-weight:600}.note{font-size:12px;color:#61776b;margin:8px 0 0}
 #leafList{display:flex;flex-direction:column;gap:7px}.leaf-btn{width:100%;border-left:5px solid #9ca3af;text-align:left;padding:9px;background:#fff}
-.leaf-btn.selected{background:#e4f1e8;outline:2px solid #24694b}.leaf-head{display:flex;align-items:center;gap:5px}
+.leaf-btn.selected{background:#e4f1e8;outline:2px solid #24694b}.leaf-head{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
 .pill{font-size:11px;color:#fff;border-radius:12px;padding:1px 7px}.tag{font-size:10px;padding:1px 4px;background:#fff0ce;color:#8a5700;border-radius:3px}
 .features{font-size:12px;color:#456052;display:grid;grid-template-columns:1fr 1fr;gap:3px 8px;margin-top:6px;font-variant-numeric:tabular-nums}
 .height-track{height:3px;background:#e4ebe6;margin-top:7px}.height-track i{display:block;height:100%;background:#8aa996}
 h2{font-size:14px;margin:0 0 8px}#featurePlot{height:250px;margin:-4px -6px}
-.kv{display:grid;grid-template-columns:1fr auto;gap:5px;font-size:12px}.kv b{font-variant-numeric:tabular-nums}
+.kv{display:grid;grid-template-columns:minmax(110px,1fr) minmax(0,1.2fr);gap:5px;font-size:12px}.kv b{font-variant-numeric:tabular-nums;text-align:right;overflow-wrap:anywhere}
 .idx-hero{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:8px;text-align:center}
 .idx-box{background:#f4f8f5;border:1px solid #dce5df;border-radius:8px;padding:6px 4px}
 .idx-box span{display:block;font-size:11px;color:#526b5e}.idx-box b{font-size:16px;color:#123f33;font-variant-numeric:tabular-nums}
@@ -40,7 +40,7 @@ h2{font-size:14px;margin:0 0 8px}#featurePlot{height:250px;margin:-4px -6px}
 <body>
 <!-- 工具栏、三维场景与五因素详情共用同一选叶状态。 -->
 <header>
-<div><h1>玉米叶片 · 五因素姿态分类</h1><small>茎叶角 θ · 相对投影面积 P · 俯仰熵 H · 相对着生高度 h · 归一化远端高差 D</small></div>
+<div><h1>玉米叶片 · 姿态分类与复核</h1><small>茎叶角 θ · 相对投影面积 P · 俯仰熵 H · 相对着生高度 h · 归一化远端高差 D</small></div>
 <span class="spacer"></span><a id="overviewLink" hidden href="index.html">返回植株总览</a>
 </header>
 <div class="toolbar">
@@ -49,8 +49,9 @@ h2{font-size:14px;margin:0 0 8px}#featurePlot{height:250px;margin:-4px -6px}
 <button id="nextPlant" aria-label="下一株">›</button>
 <label>叶片 <select id="leafSel" aria-label="叶片"></select></label>
 <button id="wholeBtn">清除选叶</button><label><input id="isolateLeaf" type="checkbox">仅看选中叶</label>
-<label>着色 <select id="colorBySel"><option value="kmeans">姿态类别</option><option value="region">观测 / 插值 / 外推</option></select></label>
+<label>着色 <select id="colorBySel"><option value="kmeans">K-means</option><option value="lda">收缩 LDA</option><option value="region">观测 / 插值 / 外推</option></select></label>
 <label>类别 <select id="classFilter"><option value="all">全部类别</option><option value="convergent">紧缩</option><option value="expanded">舒展</option><option value="drooping">下垂</option></select></label>
+<label>复核 <select id="reviewFilter"><option value="all">全部叶片</option><option value="review">全部待复核</option><option value="gap">中脉缺口</option><option value="area">叶面支撑</option><option value="disagree">两法分歧</option><option value="lopo">留株换类</option><option value="switch">扰动换类</option></select></label>
 <button id="resetFilters">清除筛选</button>
 </div>
 <div class="toolbar">
@@ -69,11 +70,11 @@ h2{font-size:14px;margin:0 0 8px}#featurePlot{height:250px;margin:-4px -6px}
 <aside>
 <p id="status" class="status" role="status">正在加载…</p>
 <div id="angleSummary" aria-live="polite"></div>
-<div class="card"><div class="legend"><span><i class="dot" style="background:#1f77b4"></i>紧缩</span><span><i class="dot" style="background:#1b9e77"></i>舒展</span><span><i class="dot" style="background:#d95f02"></i>下垂</span></div><div id="summary"></div><p class="note" id="modelNote"></p></div>
+<div class="card"><div id="legend" class="legend"><span><i class="dot" style="background:#1f77b4"></i>紧缩</span><span><i class="dot" style="background:#1b9e77"></i>舒展</span><span><i class="dot" style="background:#d95f02"></i>下垂</span></div><div id="summary"></div><p class="note" id="modelNote"></p></div>
 <div class="card" id="indexCard" hidden><h2>株型符合度指数（整株）</h2><div id="plantIndexInfo"></div></div>
-<div class="card"><h2>茎叶角与着生高度</h2><div id="featurePlot"></div><p class="note" id="featureNote"></p></div>
-<div class="card"><h2>五因素详情</h2><div id="selectionInfo" class="note">点击曲面、叶片卡片或散点选叶。</div></div>
-<h2>叶片 · 按着生高度从上到下</h2><div id="leafList"></div>
+<div class="card" id="featureCard"><h2>茎叶角与着生高度</h2><div id="featurePlot"></div><p class="note" id="featureNote"></p></div>
+<div class="card"><h2>单叶详情与复核</h2><div id="selectionInfo" class="note">点击曲面、叶片卡片或散点选叶。</div></div>
+<h2 id="listHeading">叶片</h2><div id="leafList"></div>
 </aside>
 </div>
 <script>
@@ -94,6 +95,13 @@ let state={plant:null,leaf:null,colorBy:'kmeans'}, plotBound=false, featureBound
 function allLeaves(){return payload?.info.leaves || [];}
 // 读取单叶分类字段，允许未分类场景继续显示。
 function record(l){return l.classification || {};}
+const percent=v=>Number.isFinite(v)?fmt(v*100,1)+'%':'未测';
+const methodName=mode=>mode==='lda'?'收缩 LDA':'K-means';
+function pose(l){
+ const r=record(l);
+ if(state.colorBy==='region')return r.pose_class||r.cluster_kmeans;
+ return state.colorBy==='lda'?r.cluster_lda:r.cluster_kmeans;
+}
 function angleSummary(idx,leafId){
  if(!Number.isFinite(idx?.theta_delta_deg))return '';
  const delta=Number(idx.theta_delta_deg.toFixed(1));
@@ -105,15 +113,32 @@ function angleSummary(idx,leafId){
 }
 // 按姿态类别筛选叶片。
 function passes(l){
- const cf=el('classFilter').value;
- return cf==='all'||record(l).cluster_kmeans===cf;
+ const cf=el('classFilter').value, r=record(l), idx=l.ideotype;
+ if(cf!=='all'&&pose(l)!==cf)return false;
+ switch(el('reviewFilter').value){
+  case 'gap':return l.midrib_review_required;
+  case 'area':return l.support_review_required;
+  case 'disagree':return r.classifier_disagreement;
+  case 'lopo':return r.lopo_switched||r.lda_lopo_switched;
+  case 'switch':return idx?.class_switch_rate>0;
+  case 'review':return idx?.review_required||l.support_review_required||l.midrib_review_required
+    ||r.classification_review_required||r.ambiguous_r080||r.lopo_switched;
+  default:return true;
+ }
 }
-// 按当前植株目录填充选择框，并同步已选叶和着色方式。
+// 仅在当前筛选范围内选叶，避免三维图已隐藏叶片，侧栏却仍显示它的详情。
+function refreshLeafOptions(){
+ const ids=allLeaves().filter(passes).map(l=>l.leaf_id);
+ if(state.leaf!=null&&!ids.includes(state.leaf))state.leaf=null;
+ const label=ids.length===allLeaves().length?'整株':'筛选结果';
+ el('leafSel').innerHTML='<option value="">'+label+'</option>'+ids.map(id=>'<option value="'+id+'">L'+id+'</option>').join('');
+ el('leafSel').value=state.leaf==null?'':String(state.leaf);
+ syncUrl();
+}
 function populate(){
  el('plantSel').innerHTML=names.map(p=>'<option value="'+esc(p)+'">'+esc(p)+' · '+catalog[p].length+'叶</option>').join('');
  el('plantSel').value=state.plant;
- el('leafSel').innerHTML='<option value="">整株</option>'+catalog[state.plant].map(id=>'<option value="'+id+'">L'+id+'</option>').join('');
- el('leafSel').value=state.leaf==null?'':String(state.leaf);
+ refreshLeafOptions();
  el('colorBySel').value=state.colorBy;
 }
 // 只更新选叶状态；重复点击同一叶不触发额外绘制。
@@ -127,7 +152,7 @@ function syncUrl(){
  if(state.leaf!=null)q.set('leaf',state.leaf);
  history.replaceState(null,'','?'+q.toString());
 }
-// 按植株和着色缓存场景；请求编号阻止旧响应覆盖新选择。
+// 每株只取一份网格，着色和复核筛选都在本地完成。
 async function selectPlant(plant,leaf=null){
  const id=++requestId;
  if(BOOTSTRAP?.offline && plant!==BOOTSTRAP.initial_plant){
@@ -136,21 +161,19 @@ async function selectPlant(plant,leaf=null){
  }
  el('status').className='status';el('status').textContent='正在加载 '+plant+'…';
  try{
-  const color=state.colorBy;
-  const key=plant+'_'+color;
-  let next=cache.get(key);
+  let next=cache.get(plant);
   if(!next){
    if(BOOTSTRAP?.offline)next=BOOTSTRAP.payload;
    else{
-    const response=await fetch('/api/scene?'+new URLSearchParams({plant,color_by:color}));
+    const response=await fetch('/api/scene?'+new URLSearchParams({plant,color_by:meta.pose_method||'kmeans'}));
     if(!response.ok)throw new Error((await response.json()).error||'数据读取失败');
     next=await response.json();
    }
-   cache.set(key,next);
+   cache.set(plant,next);
   }
   if(id!==requestId)return;
   payload=next;state.plant=plant;state.leaf=(catalog[plant]||[]).includes(leaf)?leaf:null;
-  populate();syncUrl();await render();
+  populate();await render();
  }catch(error){if(id===requestId){el('status').className='status error';el('status').textContent='加载失败：'+error.message;}}
 }
 // 将快速连续操作合并到动画帧，串行绘制直至追上最新状态。
@@ -169,12 +192,15 @@ function render(){
 // 仅切换植株或着色时构造轨迹；观测面和推断面分别控制显示。
 function buildTraces(){
  const result=[];
+ const byId=new Map(allLeaves().map(l=>[l.leaf_id,l]));
  for(const raw of payload.traces){
   if(raw.group==='labels'){
    (raw.leaf_ids||allLeaves().map(l=>l.leaf_id)).forEach((lid,i)=>{
+    const leaf=byId.get(lid), r=record(leaf), c=ci(pose(leaf));
+    const label='L'+lid+(r.cluster_kmeans?' '+c.zh:'')+(r.ambiguous_r080?'*':'')+(r.lopo_switched?'!':'');
     result.push({group:'labels',leaf_id:lid,type:'scatter3d',mode:'markers+text',
-     x:[raw.x[i]],y:[raw.y[i]],z:[raw.z[i]],text:[raw.text[i]],hovertext:[raw.hovertext[i]],
-     marker:{...raw.marker,color:raw.marker.color[i]},textfont:{...raw.textfont,color:raw.textfont.color[i]},
+     x:[raw.x[i]],y:[raw.y[i]],z:[raw.z[i]],text:[label],hovertext:[raw.hovertext[i]],
+     marker:{...raw.marker,color:c.color},textfont:{...raw.textfont,color:c.color},
      textposition:'top center',hoverinfo:'text',showlegend:false,meta:{leaf_id:lid}});
    });
   }else if(raw.type==='mesh3d'&&raw.face_regions){
@@ -184,6 +210,10 @@ function buildTraces(){
     const t={...raw,inferred,meta:{leaf_id:raw.leaf_id}};
     for(const axis of ['i','j','k'])t[axis]=indices.map(i=>raw[axis][i]);
     if(state.colorBy==='region'){delete t.color;t.facecolor=indices.map(i=>raw.region_facecolors[i]);}
+    else{
+     const c=ci(pose(byId.get(raw.leaf_id)));
+     t.color=c.color;t.name='L'+raw.leaf_id+' · '+c.zh;
+    }
     result.push(t);
    }
   }else{
@@ -204,6 +234,11 @@ async function drawPlot(){
  const isolate=el('isolateLeaf').checked&&state.leaf!=null;
  const visible=allLeaves().filter(l=>passes(l)&&(!isolate||l.leaf_id===state.leaf));
  const ids=new Set(visible.map(l=>l.leaf_id));
+ let scope='整株';
+ if(!visible.length)scope='没有匹配的叶片';
+ else if(isolate||visible.length===1)scope='L'+visible[0].leaf_id;
+ else if(visible.length<allLeaves().length)scope='筛选出 '+visible.length+' 片叶';
+ const title=esc(state.plant)+' · '+scope;
  const show={points:el('chkPoints').checked,surface:el('chkSurface').checked,midrib:el('chkMidrib').checked,stem:el('chkStem').checked,labels:el('chkLabels').checked};
  const key=state.plant+'_'+state.colorBy;
  updatingPlot=true;
@@ -216,7 +251,7 @@ async function drawPlot(){
     return t;
    });
    await Plotly.react('plot',traces,{
-    title:{text:esc(state.plant)+' · 整株',x:.025,font:{size:15}},
+    title:{text:title,x:.025,font:{size:15}},
     margin:{l:0,r:0,t:40,b:0},paper_bgcolor:'#fff',showlegend:false,
     scene:{aspectmode:'data',xaxis:{title:'X'},yaxis:{title:'Y'},zaxis:{title:'Z'},camera:cameraDefault},
     uirevision:state.plant
@@ -226,7 +261,8 @@ async function drawPlot(){
   const mask=drawnTraces.map(t=>t.group==='selection'?false:
    show[t.group]!==false&&(!t.inferred||el('chkInferred').checked)&&(t.leaf_id==null||ids.has(t.leaf_id)));
   // 选叶和筛选仅改可见性，保持 WebGL 几何缓冲与轨迹身份不变。
-  await Plotly.restyle('plot',{visible:mask});
+  if(el('plot').layout.title.text===title)await Plotly.restyle('plot',{visible:mask});
+  else await Plotly.update('plot',{visible:mask},{'title.text':title});
   const label=drawnTraces.find(t=>t.group==='labels'&&t.leaf_id===state.leaf);
   const index=drawnTraces.length-1;
   await Plotly.restyle('plot',{x:[label?label.x:[]],y:[label?label.y:[]],z:[label?label.z:[]],
@@ -241,17 +277,19 @@ async function drawPlot(){
   }
  }finally{updatingPlot=false;}
  renderSidebar(visible);
- await renderFeatures();
+ if(meta.has_classification)await renderFeatures();
 }
 // 更新整株类别计数、株型指数、选叶五因素及按着生高度排列的叶片卡片。
 function renderSidebar(visible){
  const leaves=allLeaves(), counts={convergent:0,expanded:0,drooping:0};
- leaves.forEach(l=>{if(record(l).cluster_kmeans in counts)counts[record(l).cluster_kmeans]++;});
- el('summary').innerHTML='<div class="counts">'+Object.entries(counts).map(([k,n])=>'<span style="color:'+ci(k).color+'">'+ci(k).zh+' '+n+'</span>').join('')+'</div>';
+ leaves.forEach(l=>{if(pose(l) in counts)counts[pose(l)]++;});
+ el('summary').innerHTML='<div class="counts"><span>整株</span>'+Object.entries(counts).map(([k,n])=>'<span style="color:'+ci(k).color+'">'+ci(k).zh+' '+n+'</span>').join('')+'</div>';
  const weight=meta.primary_model?.height_weight;
  const farWeight=meta.primary_model?.far_height_diff_weight;
- el('modelNote').textContent='默认显示有观测支撑的叶面。勾选“显示插值/外推面”查看完整估计域。'
-  +(weight==null?'':'高度权重 '+fmt(weight,2)+(farWeight==null?'':'，归一化远端高差权重 '+fmt(farWeight,2))+'。');
+ el('modelNote').textContent=(payload.info.plant_index?
+   '评分采用 '+methodName(meta.pose_method)+'。切换着色时，分数保持不变。':'')
+  +(state.colorBy!=='kmeans'||weight==null?'':'K-means 高度权重 '+fmt(weight,2)+(farWeight==null?'':'，远端高差权重 '+fmt(farWeight,2))+'。')
+  +'红线标出中脉支撑缺口。可勾选点云检查局部观测。';
  const pidx=payload?.info?.plant_index;
  if(el('indexCard')){
   el('indexCard').hidden=!pidx;
@@ -264,15 +302,34 @@ function renderSidebar(visible){
     +[['包络符合度 S_env',fmt(pidx.s_envelope==null?null:100*pidx.s_envelope,1)],
       ['受光效率 S_light',fmt(pidx.s_light==null?null:100*pidx.s_light,1)],
       ['类别比例 S_comp',fmt(pidx.s_composition==null?null:100*pidx.s_composition,1)],
-      ['叶均值 (角/投/熵/Δz)',[pidx.mean_s_angle,pidx.mean_s_proj,pidx.mean_s_entropy,pidx.mean_s_far_dz].map(v=>fmt(v==null?null:100*v,0)).join(' / ')]
+      ['叶均值 (角/投/熵/Δz)',[pidx.mean_s_angle,pidx.mean_s_proj,pidx.mean_s_entropy,pidx.mean_s_far_dz].map(v=>fmt(v==null?null:100*v,0)).join(' / ')],
+      ...(pidx.rank_p025!=null?[
+       [pidx.rank_scenario==='fixed'?'固定标签名次区间':'重新判类名次区间',pidx.rank_p025+'–'+pidx.rank_p975],
+       ['第一 / 前三频率',percent(pidx.top1_frequency)+' / '+percent(pidx.top3_frequency)]
+      ]:[]),
+      ...(pidx.most_influential_leaf!=null?[
+       ['逐叶留一影响最大','L'+pidx.most_influential_leaf+' · '+(pidx.score_delta_without_leaf>0?'+':'')+fmt(pidx.score_delta_without_leaf,2)+' 分']
+      ]:[])
      ].map(([k,v])=>'<span>'+k+'</span><b>'+esc(v)+'</b>').join('')+'</div>';
   }
  }
  el('status').textContent='植株 '+state.plant+' · 显示 '+visible.length+' / '+leaves.length+' 片叶 · 拖动旋转，滚轮缩放';
  const selected=leaves.find(l=>l.leaf_id===state.leaf), r=selected?record(selected):null, lidx=selected?selected.ideotype:null;
  el('angleSummary').innerHTML=angleSummary(lidx,state.leaf);
- const selRows=r?[
-  ['叶片 / 类别','L'+selected.leaf_id+' · '+ci(r.cluster_kmeans).zh],
+ const selRows=selected&&!selected.classification?[
+  ['叶片','L'+selected.leaf_id],['观测叶长',fmt(selected.observed_length,3)],
+  ['曲面面积',fmt(selected.surface_area,4)],['最长中脉缺口占比',percent(selected.midrib_gap_fraction)],
+  ['远离点云面积占比',percent(selected.support_far_area_fraction)]
+ ]:r?[
+  ['叶片 / 当前类别','L'+selected.leaf_id+' · '+ci(pose(selected)).zh],
+  ...(r.cluster_lda?[['K-means / LDA',ci(r.cluster_kmeans).zh+' / '+ci(r.cluster_lda).zh],
+    ['LDA 预测方式',r.lda_prediction==='held_out'?'整株留出':'全量模型']]:[]),
+  ...(r.cluster_kmeans_lopo_oof?[['K-means 整株留出',ci(r.cluster_kmeans_lopo_oof).zh]]:[]),
+  ...(meta.unmatched_leaves?.some(k=>k.plant_id===state.plant&&k.leaf_id===state.leaf)?
+     [['人工标注对照','两种留出预测均与人工标注不同']]:[]),
+  ...(lidx?.class_switch_rate!=null?[['扰动换类 / 重拟合换类',percent(lidx.class_switch_rate)+' / '+percent(lidx.refit_switch_rate)]]:[]),
+  ...(lidx?.review_reasons?[['复核原因',lidx.review_reasons]]:[]),
+  ['最长中脉缺口占比',percent(selected.midrib_gap_fraction)],
   ...(lidx?[
    ['单叶符合度 I_L',fmt(lidx.leaf_index_il,1)+' / 100'],
    ['单叶分项 (角/投/熵/Δz)',[lidx.s_angle,lidx.s_proj,lidx.s_entropy,lidx.s_far_dz].map(v=>fmt(v==null?null:100*v,0)).join(' / ')]
@@ -283,13 +340,25 @@ function renderSidebar(visible){
   ['归一化远端高差 D',fmt(r.far_dz_norm??lidx?.far_dz_norm,3)],['远端高差 Δz',fmt(r.far_end_height_diff,3)],
   ['水平投影面积',fmt(r.projected_area_element,4)],['观测面积占比',fmt(r.coverage_observed == null ? null : 100*r.coverage_observed,1)+'%'],
   ['外推面积占比',fmt(r.coverage_extrapolated == null ? null : 100*r.coverage_extrapolated,1)+'%'],['原始簇距离比 r',fmt(r.distance_ratio_r,3)],
-  ['角度、投影与熵三因素聚类',ci(r.cluster_without_height).zh],['重建支撑复查',selected.support_review_required?'需复核':'未触发支撑告警'],['远离点云面积占比',fmt(selected.support_far_area_fraction==null?null:100*selected.support_far_area_fraction,1)+'%']
+  ['角度、投影与熵三因素聚类',ci(r.cluster_without_height).zh],
+  ...(r.changed_by_height_weight!=null?[['高度距离权重置零',r.changed_by_height_weight?'换类':'不换类']]:[]),
+  ['远离点云面积占比',percent(selected.support_far_area_fraction)]
  ]:null;
- el('selectionInfo').innerHTML=selRows?'<div class="kv">'+selRows.map(([k,v])=>'<span>'+k+'</span><b>'+esc(v)+'</b>').join('')+'</div>':'点击曲面、叶片卡片或散点查看五因素。勾选“仅看选中叶”可单独检查。';
- const sorted=[...leaves].filter(passes).sort((a,b)=>(record(b).relative_height??-1)-(record(a).relative_height??-1));
+ el('selectionInfo').innerHTML=selRows?'<div class="kv">'+selRows.map(([k,v])=>'<span>'+k+'</span><b>'+esc(v)+'</b>').join('')+'</div>':'点击曲面或卡片选叶。勾选“仅看选中叶”可单独检查。';
+ el('listHeading').textContent=!meta.has_classification?'叶片 · 按叶号':el('reviewFilter').value==='all'
+  ?'叶片 · 按着生高度从上到下':'叶片 · 按换类频率从高到低';
+ const sorted=[...leaves].filter(passes).sort((a,b)=>el('reviewFilter').value==='all'
+  ?(record(b).relative_height??-1)-(record(a).relative_height??-1)
+  :(b.ideotype?.class_switch_rate??0)-(a.ideotype?.class_switch_rate??0));
  el('leafList').innerHTML=sorted.length?sorted.map(l=>{
-  const r=record(l), c=ci(r.cluster_kmeans), selected=l.leaf_id===state.leaf, li=l.ideotype;
-  const tags=(r.ambiguous_r080?'<span class="tag">边界</span>':'')+(r.changed_by_height?'<span class="tag">对照不同</span>':'')+(l.support_review_required?'<span class="tag">支撑待查</span>':'')+(r.semantic_reassigned?'<span class="tag">语义调整</span>':'');
+  const r=record(l), c=ci(pose(l)), selected=l.leaf_id===state.leaf, li=l.ideotype;
+  const tags=[r.ambiguous_r080&&'边界',r.endpoint_sensitive&&'阈值敏感',
+    (r.lopo_switched||r.lda_lopo_switched)&&'留株换类',r.classifier_disagreement&&'两法分歧',
+    l.support_review_required&&'叶面待查',l.midrib_review_required&&'中脉缺口',
+    li?.class_switch_rate>0&&('换类 '+percent(li.class_switch_rate)),
+    r.semantic_reassigned&&'语义调整'].filter(Boolean).map(v=>'<span class="tag">'+v+'</span>').join('');
+  if(!l.classification)return '<button class="leaf-btn'+(selected?' selected':'')+'" data-leaf="'+l.leaf_id+'">'
+   +'<span class="leaf-head">L'+l.leaf_id+' '+tags+'</span>中脉最长缺口 '+percent(l.midrib_gap_fraction)+'</button>';
   return '<button class="leaf-btn'+(selected?' selected':'')+'" style="border-left-color:'+c.color+'" data-leaf="'+l.leaf_id+'"><span class="leaf-head"><b>L'+l.leaf_id+'</b><span class="pill" style="background:'+c.color+'">'+c.zh+'</span>'+tags+'</span><span class="features"><span>θ '+fmt(r.stem_leaf_angle_deg,1)+'°</span><span>相对投影面积 '+fmt(r.rel_projected_area,3)+'</span><span>俯仰熵 '+fmt(r.pitch_entropy_b12,3)+'</span><span>相对高度 '+fmt(r.relative_height,3)+'</span><span>远端高差 Δz '+fmt(r.far_end_height_diff,3)+'</span>'+(li?'<span>符合度 I_L '+fmt(li.leaf_index_il,1)+'</span>':'')+'</span><span class="height-track"><i style="width:'+Math.max(0,Math.min(100,100*(r.relative_height||0)))+'%"></i></span></button>';
  }).join(''):'<div class="empty">没有符合筛选条件的叶片。</div>';
  el('leafList').querySelectorAll('[data-leaf]').forEach(button=>button.onclick=()=>{const id=Number(button.dataset.leaf);selectLeaf(state.leaf===id?null:id);});
@@ -298,10 +367,10 @@ function renderSidebar(visible){
 async function renderFeatures(){
  updatingFeature=true;
  try{
- const key=state.plant+'_'+el('classFilter').value;
+ const key=[state.plant,state.colorBy,el('classFilter').value,el('reviewFilter').value].join('_');
  if(key!==featureKey){
   featureGroups=Object.entries(CLS).map(([name,c])=>({
-   name,c,leaves:allLeaves().filter(l=>passes(l)&&record(l).cluster_kmeans===name)
+   name,c,leaves:allLeaves().filter(l=>passes(l)&&pose(l)===name)
   }));
   const features=featureGroups.map(({c,leaves:group})=>({
    type:'scatter',mode:'markers',name:c.zh,
@@ -343,9 +412,11 @@ el('prevPlant').onclick=()=>selectPlant(names[(names.indexOf(state.plant)-1+name
 el('nextPlant').onclick=()=>selectPlant(names[(names.indexOf(state.plant)+1)%names.length]);
 el('leafSel').onchange=()=>selectLeaf(el('leafSel').value===''?null:Number(el('leafSel').value));
 el('wholeBtn').onclick=()=>selectLeaf(null);
-el('colorBySel').onchange=()=>{state.colorBy=el('colorBySel').value;syncUrl();if(BOOTSTRAP?.offline)render();else selectPlant(state.plant,state.leaf);};
-for(const id of ['classFilter','chkPoints','chkSurface','chkMidrib','chkStem','chkLabels','isolateLeaf','chkInferred'])el(id).onchange=render;
-el('resetFilters').onclick=()=>{el('classFilter').value='all';state.leaf=null;el('leafSel').value='';syncUrl();render();};
+function applyFilters(){refreshLeafOptions();return render();}
+el('colorBySel').onchange=()=>{state.colorBy=el('colorBySel').value;return applyFilters();};
+el('classFilter').onchange=el('reviewFilter').onchange=applyFilters;
+for(const id of ['chkPoints','chkSurface','chkMidrib','chkStem','chkLabels','isolateLeaf','chkInferred'])el(id).onchange=render;
+el('resetFilters').onclick=()=>{el('classFilter').value='all';el('reviewFilter').value='all';state.leaf=null;return applyFilters();};
 el('resetCamera').onclick=()=>Plotly.relayout('plot',{'scene.camera':cameraDefault});
 el('frontView').onclick=()=>Plotly.relayout('plot',{'scene.camera':{eye:{x:0,y:2.3,z:.25},up:{x:0,y:0,z:1}}});
 el('topView').onclick=()=>Plotly.relayout('plot',{'scene.camera':{eye:{x:0,y:0,z:2.5},up:{x:0,y:1,z:0}}});
@@ -357,11 +428,16 @@ async function boot(){
   let data=BOOTSTRAP;
   if(!data){const res=await fetch('/api/catalog');if(!res.ok)throw new Error('无法读取植株目录');data=await res.json();}
   catalog=data.catalog;names=Object.keys(catalog);meta=data.classification_metadata||{};
+  meta.has_classification=data.has_classification;
+  el('legend').style.display=data.has_classification?'flex':'none';
+  el('summary').hidden=el('featureCard').hidden=el('classFilter').disabled=!data.has_classification;
   if(!names.length)throw new Error('没有可用的重建植株');
   if(data.offline)el('overviewLink').hidden=false;
   const q=new URLSearchParams(location.search);
   state.plant=catalog[q.get('plant')]?q.get('plant'):(data.initial_plant||names[0]);
   state.colorBy=q.get('color_by')||data.initial_color_by||'kmeans';
+  el('colorBySel').querySelector('[value=lda]').disabled=!meta.has_lda;
+  if(!['lda','kmeans','region'].includes(state.colorBy)||(state.colorBy==='lda'&&!meta.has_lda))state.colorBy='kmeans';
   if(!data.has_classification){state.colorBy='region';el('colorBySel').querySelector('[value=kmeans]').disabled=true;}
   const leaf=q.has('leaf')?Number(q.get('leaf')):data.initial_leaf;
   await selectPlant(state.plant,leaf);

@@ -30,7 +30,7 @@ from scipy.spatial import cKDTree
 from .entropy import (
     model_pitch_entropies, normal_hemisphere_entropy, surface_grid_quadrature, triangle_normals_and_areas,
 )
-from .geometry import fit_pspline_gcv
+from .geometry import MIDRIB_GAP_LIMIT, fit_pspline_gcv
 from .surface import MaizeLeafModel
 
 
@@ -670,6 +670,7 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         qpath = leaves_dir / f"leaf_{lid:02d}_quality.json"
         t_json = json.loads(tpath.read_text(encoding="utf-8")) if tpath.is_file() else {}
         q_json = json.loads(qpath.read_text(encoding="utf-8")) if qpath.is_file() else {}
+        gap = q_json.get("support", {}).get("midrib_gap_fraction", t_json.get("midrib_gap_fraction"))
 
         model = MaizeLeafModel.load(mpath)
         sv, faces = model.mesh_grid(mesh_nu, mesh_nv)
@@ -718,6 +719,8 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
             "coverage_extrapolated": cov_ext,
             "support_far_area_fraction": t_json.get("support_far_area_fraction", float("nan")),
             "support_review_required": bool(t_json.get("support_review_required", False)),
+            "midrib_gap_fraction": gap,
+            "midrib_review_required": gap > MIDRIB_GAP_LIMIT if gap is not None else None,
             "open_terminal_cross_section": bool(model.open_tip),
             "fit_rmse": float(t_json.get("fit_rmse", float("nan"))),
             "scan_distance_median": float(t_json.get("scan_distance_median", float("nan"))),

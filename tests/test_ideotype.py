@@ -1,4 +1,5 @@
 """阶段 F 五因素联动理想株型符合度指数（I_A / I_L / I）与四项验证回归测试。"""
+import json
 import math
 from pathlib import Path
 import subprocess
@@ -11,6 +12,7 @@ import numpy as np
 from maize_leaf.io import write_csv
 from maize_leaf.ideotype import (
     DEFAULT_ALPHA,
+    DEFAULT_PERTURBATION_SCALES,
     compute_leaf_ideotype_scores,
     compute_plant_ideotype_scores,
     ideal_envelope_radius,
@@ -99,6 +101,50 @@ class StageFIdeotypeIndexTests(unittest.TestCase):
             html = (root / "index/index_analysis.html").read_text(encoding="utf-8")
             for token in ("4 株 / 20 片叶", "4 株排名", "0.65 I_A + 0.35 I_L", "7 次", "13 次"):
                 self.assertIn(token, html)
+            report = json.loads((root / "index/index_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["rank_scenario"], "fixed")
+            self.assertEqual(list(report["validations"]["perturbation"]["rank_scenarios"]), ["fixed"])
+
+    def test_same_draws_reclassify_and_count_switched_leaves(self):
+        plants, env, leaves = _synthetic_dataset(5)
+        for r in leaves:
+            r["pose_class"] = "expanded"
+            r["midrib_review_required"] = False
+        leaves[0]["midrib_review_required"] = True
+        options = dict(n_trials=4, seed=77, perturbation_scales={k: 0 for k in DEFAULT_PERTURBATION_SCALES})
+        fixed = run_perturbation_validation(plants, env, leaves, **options)
+        labels = np.ones(len(leaves), dtype=int)
+        labels[-5:] = 2
+        trials = run_perturbation_validation(plants, env, leaves, **options,
+                                              reclassifiers={"reclassify": lambda rows: labels})
+        self.assertEqual(fixed["monte_carlo"], trials["monte_carlo"])
+        self.assertEqual(trials["structural_comparisons"]["exclude_geometry_review_leaves"]["excluded_leaves"], 4)
+        result = trials["rank_scenarios"]["reclassify"]
+        self.assertEqual(result["switched_leaves_median"], 5)
+        self.assertEqual([r["rate"] for r in result["leaf_switch_rates"]], [0.] * 20 + [1.] * 5)
+        for r in leaves[-5:]:
+            r["pose_class"] = "drooping"
+        expected = compute_plant_ideotype_scores(plants, env, compute_leaf_ideotype_scores(leaves))
+        for plant in expected:
+            ranks = result["plants"][plant["plant_id"]]
+            self.assertEqual((ranks["rank_p025"], ranks["rank_p975"]), (plant["rank"], plant["rank"]))
+            self.assertEqual(ranks["top3_frequency"], float(plant["rank"] <= 3))
+
+    def test_influential_leaf_is_largest_absolute_change_in_own_plant(self):
+        plants, env, leaves = _synthetic_dataset(3)
+        results = run_bootstrap_validation(plants, env, leaves, n_boot=4)
+        influence = results["leave_one_leaf_out"]["most_influential_leaf"]
+        scored = compute_leaf_ideotype_scores(leaves)
+        baseline = compute_plant_ideotype_scores(plants, env, scored)
+        p = baseline[0]
+        shifts = {}
+        for leaf in scored:
+            if leaf["plant_id"] == p["plant_id"]:
+                reduced = compute_plant_ideotype_scores(plants, env, [l for l in scored if l is not leaf])
+                shifts[leaf["leaf_id"]] = reduced[0]["composite_index_i"] - p["composite_index_i"]
+        record = influence[p["plant_id"]]
+        self.assertEqual(record["leaf_id"], max(shifts, key=lambda k: abs(shifts[k])))
+        self.assertAlmostEqual(record["score_delta"], shifts[record["leaf_id"]])
 
     def test_ideal_leaf_and_plant_achieve_exact_100(self):
         """检查严格匹配目标的合成单叶与整株得分均为 100。"""

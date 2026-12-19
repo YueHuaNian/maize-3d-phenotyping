@@ -1,23 +1,11 @@
-"""阶段 3（主入口）：基于五项形态与位置特征的玉米叶片姿态三分类。
+"""阶段 3 按株验证叶姿分类，保留五因素 K-means 基线，可选四因素收缩 LDA。
 
-功能说明：
-    读取阶段 2 表型表（默认 outputs/phenotypes_v2/leaf_traits.csv），执行：
-    1. 特征构造：茎叶角 θ、同株相对投影面积 P、纵轴俯仰角信息熵 H_pitch、相对茎高 h 与
-       离茎最远端相对叶基高度差 Δz（z_far - z_base）；
-    2. 标准化与加权：在每个 LOPO 训练折内拟合 median/IQR，再按平方距离权重 [1, 1, 1, w_h, w_dz] 缩放；
-    3. 聚类与语义判定：全局 K-means++（k=3）学习三类原型，结合顶部小型幼叶与端点距离比规则输出
-       紧缩 / 舒展 / 下垂标签（每株不设强制类别配额）；
-    4. 稳定性与敏感性评估：14 株留一株交叉验证（LOPO）、特征消融、高度权重扫描与距离比敏感性；
-    5. 导出逐叶分类表、逐株类别占比表、完整 JSON 报告与交互式四联诊断页。
-
-注意：
-    LOPO ARI 衡量相对全数据划分的稳定性，而非无人工标签条件下的分类准确率；
-    因高度已作为聚类输入，其高度分层结果仅作描述统计，不作独立验证。
-
-常用命令：
-    python scripts/classify_leaf_pose.py --height-weight 1.0 --far-height-diff-weight 1.0
+--manual-labels 接受整批人工标签，按株嵌套交叉验证并保存模型。
+--model-report 复用训练报告，支持只有一株的新批次。
+--classifier 选择传给评分和查看器的分类，默认 kmeans。
 """
 import argparse
+from html import escape
 import os
 from pathlib import Path
 import sys
@@ -37,8 +25,10 @@ from plotly.subplots import make_subplots
 from maize_leaf.classification import (
     ABLATION_MODELS, CLASS_NAMES, DEFAULT_FAR_HEIGHT_DIFF_WEIGHT, DEFAULT_HEIGHT_WEIGHT,
     DEFAULT_POSE_POLICY, PRIMARY_FEATURES, adjusted_rand_index, lopo_validate,
-    contextual_predict, KMeansModel,
+    contextual_predict, feature_matrix, KMeansModel, predict_prototypes,
 )
+from maize_leaf.batch import read_report, recorded_path, stage_path, traits_metadata
+from maize_leaf.supervised import apply_lda, load_labels, metrics, paired_holdout, train_lda
 from maize_leaf.io import read_csv, sha256_file, write_csv, write_json
 from maize_leaf.viz import ensure_plotly_js
 
@@ -84,7 +74,7 @@ def height_distribution(labels, heights):
     return result
 
 
-def make_diagnostics(output, primary, ablations, sensitivity, rows):
+def make_diagnostics(primary, ablations, sensitivity, rows):
     """生成交互式四联诊断 HTML（PCA 仅用于二维可视化投影，不参与聚类距离计算）。"""
     fig = make_subplots(rows=2, cols=2, subplot_titles=(
         "Weighted feature space (PCA display)", "Cluster centroids (weighted robust scale)",
@@ -113,29 +103,22 @@ def make_diagnostics(output, primary, ablations, sensitivity, rows):
                             y=[r["lopo_oof_ari"] for r in sensitivity], mode="lines+markers",
                             name="Height sweep: OOF ARI", line=dict(color="#d95f02")), row=2, col=2)
     fig.update_layout(template="plotly_white", height=800, width=1200, barmode="group",
-                      margin=dict(t=85, b=100), title="Five-factor leaf pose classification",
+                      margin=dict(t=85, b=100), title="K-means · 五因素原型与敏感性",
                       legend=dict(orientation="h", y=-0.14))
     fig.update_xaxes(title_text="Squared-distance height weight", row=2, col=2)
-    fig.write_html(str(output / "classification_analysis.html"), include_plotlyjs="assets/plotly.min.js")
+    return fig.to_html(full_html=False, include_plotlyjs="assets/plotly.min.js")
 
 
-def run(traits_csv, output, seed=42, height_weight=DEFAULT_HEIGHT_WEIGHT,
-        far_height_diff_weight=DEFAULT_FAR_HEIGHT_DIFF_WEIGHT):
-    """执行完整的五因素三分类、特征消融、权重/规则敏感性分析并导出报告与图表。"""
+def fit_kmeans(rows, plants, seed, height_weight, far_height_diff_weight):
+    """拟合五因素原型并生成消融与敏感性对照。"""
     if not np.isfinite(height_weight) or height_weight < 0:
         raise ValueError("Height weight must be finite and nonnegative")
     if not np.isfinite(far_height_diff_weight) or far_height_diff_weight < 0:
         raise ValueError("Far-end height difference weight must be finite and nonnegative")
-    t0 = time.time()
-    # 1. 加载表型表并准备植株分组与高度数组
-    rows = load_traits(traits_csv)
-    plants = np.array([r["plant_id"] for r in rows])
-    heights = np.array([r["relative_height"] for r in rows])
-
     def fit(features, weight=height_weight, far_weight=far_height_diff_weight):
         # 仅主模型使用显式顶部幼叶/端点语义规则，消融对照使用原始原型聚类
         """按指定特征与高度/远端高差权重拟合全局原型并应用统一语义规则。"""
-        X = np.array([[float(r[name]) for name in features] for r in rows])
+        X = feature_matrix(rows, features)
         weights = [
             weight if name == "relative_height"
             else (far_weight if name in ("far_dz_norm", "far_end_height_diff") else 1.0)
@@ -152,72 +135,35 @@ def run(traits_csv, output, seed=42, height_weight=DEFAULT_HEIGHT_WEIGHT,
         print(f"{name}: OOF ARI={metrics['lopo_oof_ari']:.4f}; "
               f"switch={metrics['lopo_oof_switch_rate_pct']:.1f}%; counts={metrics['class_counts']}", flush=True)
     primary = outcomes["M6_primary"]
-    no_height = outcomes["M3_morphology"]
+    primary["morphology"] = outcomes["M3_morphology"]["full_labels"]
     sensitivity = []
     for weight in sorted({0.0, 0.25, 0.5, 1.0, 2.0, float(height_weight)}):
         trial = primary if weight == height_weight else fit(PRIMARY_FEATURES, weight)
+        if weight == 0:
+            primary["zero_height"] = trial["full_labels"]
         sensitivity.append({"height_weight": weight, **trial["metrics"],
                             "ari_vs_primary": adjusted_rand_index(primary["full_labels"], trial["full_labels"])})
 
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    ensure_plotly_js(output)
-    leaf_rows = []
-    for i, row in enumerate(rows):
-        lbl = int(primary["full_labels"][i])
-        oof = int(primary["oof_labels"][i])
-        record = {"plant_id": row["plant_id"], "leaf_id": int(row["leaf_id"])}
-        for name in ["stem_leaf_angle_deg", "projection_ratio", "rel_projected_area", "pitch_entropy_b12", "relative_height",
-                     "stem_rel_height", "norm_base_height", "far_end_height_diff", "far_dz_norm", "far_end_stem_dist",
-                     "projected_area_element", "surface_area",
-                     "quality_weight", "coverage_observed", "coverage_extrapolated", "tip_gain", "droop_ratio"]:
-            record[name] = float(row[name])
-        record.update(cluster_kmeans=CLASS_NAMES[lbl], cluster_kmeans_id=lbl,
-                      cluster_kmeans_lopo_oof=CLASS_NAMES[oof], lopo_switched=bool(lbl != oof),
-                      distance_ratio_r=float(primary["distance_ratio"][i]),
-                      ambiguous_r080=bool(primary["distance_ratio"][i] > 0.80),
-                      cluster_raw_kmeans=CLASS_NAMES[int(primary["raw_labels"][i])],
-                      semantic_reassigned=bool(lbl != primary["raw_labels"][i]),
-                      cluster_without_height=CLASS_NAMES[int(no_height["full_labels"][i])],
-                      changed_by_height=bool(lbl != no_height["full_labels"][i]))
-        leaf_rows.append(record)
-    write_csv(output / "leaf_classifications.csv", leaf_rows)
-    plant_rows = []
-    for plant in sorted(set(plants)):
-        sub = [r for r in leaf_rows if r["plant_id"] == plant]
-        plant_rows.append({"plant_id": plant, "leaf_count": len(sub),
-                           **{f"n_{c}": sum(r["cluster_kmeans"] == c for r in sub) for c in CLASS_NAMES},
-                           "n_ambiguous": sum(r["ambiguous_r080"] for r in sub),
-                           "n_lopo_switched": sum(r["lopo_switched"] for r in sub),
-                           "n_changed_by_height": sum(r["changed_by_height"] for r in sub)})
-    write_csv(output / "plant_class_fractions.csv", [
-        {**r, **{f"class_fraction_{c}": r[f"n_{c}"] / r["leaf_count"] for c in CLASS_NAMES}}
-        for r in plant_rows
-    ])
     centroids = {
         name: {"n_leaves": int(np.sum(primary["full_labels"] == c)),
                "prototype_raw": dict(zip(PRIMARY_FEATURES, primary["centers_raw"][c].tolist())),
                "final_class_mean": {f: float(np.mean([float(rows[i][f]) for i in np.flatnonzero(primary["full_labels"] == c)])) if np.any(primary["full_labels"] == c) else None for f in PRIMARY_FEATURES}}
         for c, name in enumerate(CLASS_NAMES)
     }
-    sources = ["src/maize_leaf/classification.py", "scripts/classify_leaf_pose.py"]
     prototype_model = KMeansModel()
     prototype_model.centers_ = primary["centers_scaled"]
     policy_sensitivity = []
+    primary["endpoint_sensitive"] = np.zeros(len(rows), dtype=bool)
+    x = feature_matrix(rows)
     for ratio in (0.5, 0.6, 2/3, 0.7, 0.8):
         labels, _, _ = contextual_predict(
             prototype_model, primary["Z_full"],
-            np.array([[float(r[f]) for f in PRIMARY_FEATURES] for r in rows]), plants,
+            x, plants,
             PRIMARY_FEATURES, {**DEFAULT_POSE_POLICY, "endpoint_distance_ratio": ratio})
+        primary["endpoint_sensitive"] |= labels != primary["full_labels"]
         policy_sensitivity.append({"endpoint_distance_ratio": ratio,
                                    "class_counts": {CLASS_NAMES[c]: int(np.sum(labels == c)) for c in range(3)}})
     report = {
-        "schema_version": "five_factor_dimless_v4",
-        "traits_csv": os.path.relpath(traits_csv, ROOT).replace("\\", "/"),
-        "traits_sha256": sha256_file(traits_csv),
-        "source_sha256": {s: sha256_file(ROOT / s) for s in sources},
-        "versions": {"python": sys.version.split()[0], "numpy": np.__version__, "scipy": scipy.__version__},
-        "seed": seed, "n_plants": len(plant_rows), "n_leaves": len(rows),
         "primary_model": {
             "scheme": "five_factor_apical_young", "features": PRIMARY_FEATURES,
             "algorithm": "kmeans++ with explicit apical-young endpoint policy",
@@ -238,40 +184,196 @@ def run(traits_csv, output, seed=42, height_weight=DEFAULT_HEIGHT_WEIGHT,
         "ablation": {k: v["metrics"] for k, v in outcomes.items()},
         "height_weight_sensitivity": sensitivity,
         "decision_policy_sensitivity": policy_sensitivity,
-        "height_distribution_descriptive": height_distribution(primary["full_labels"], heights),
         "interpretation": {
-            "stability": "LOPO OOF ARI compares held-out predictions with the full-data partition; no external truth labels",
+            "stability": "LOPO OOF ARI compares held-out predictions with the full-data partition; K-means stability only",
             "height": "Height is an input. Its class distribution is descriptive, not independent biological validation",
             "far_height_diff": "Signed vertical offset z_far - z_base (input coordinate units) from leaf base to the leaf-surface point farthest from the stem centerline; distinguishes upward vs downward overall lift",
-            "projection": "Element horizontal projection / maximum element projection in the same plant; retains relative leaf size; geometry proxy, not photosynthetic capacity",
+            "projection": "Element horizontal projection / maximum element projection in the same plant; retains relative leaf size; relative geometry proxy",
             "entropy": "Area-weighted longitudinal tangent pitch entropy, 12 fixed bins; not a signed droop measure",
             "development_policy": "Apical small-leaf limits and distance margin are expert-guided initial settings, not validated biological constants; no forced class counts",
             "ablation": "Only the full-feature primary uses the explicit endpoint policy; ablations are raw prototype clustering and are not controlled policy-effect estimates",
             "comparison_flag": "changed_by_height compares contextual labels with raw no-height clustering; it includes policy differences and is not an isolated height effect",
-            "uncertainty": "All leaves retained; coverage and extrapolation exported for review; missing-tip robustness remains unresolved",
-            "senescence": "Drooping is a geometric label, not a diagnosis of leaf senescence",
+            "height_weight_effect": "changed_by_height_weight sets only the height distance weight to zero, retaining the endpoint policy",
         },
-        "elapsed_s": round(time.time() - t0, 2),
     }
+    return primary, report
+
+
+def class_records(rows, primary, lda, method):
+    """同时保留两种判类及各自的复核依据，评分只读选定的一列。"""
+    if lda:
+        x = feature_matrix(rows, lda["features"])
+        plants = [row["plant_id"] for row in rows]
+        probabilities = apply_lda(x, plants, lda)
+        lda_labels = probabilities.argmax(axis=1)
+        full = apply_lda(x, plants, lda, full=True).argmax(axis=1)
+    records = []
+    for i, row in enumerate(rows):
+        lbl = int(primary["full_labels"][i])
+        has_folds = "oof_labels" in primary
+        oof = int(primary["oof_labels"][i]) if has_folds else None
+        supervised = int(lda_labels[i]) if lda else None
+        held_out = bool(lda and row["plant_id"].removeprefix("plant_") in lda["folds"])
+        ambiguous = bool(primary["distance_ratio"][i] > .80)
+        switched = bool(lbl != oof) if has_folds else None
+        endpoint = bool(primary["endpoint_sensitive"][i]) if has_folds else None
+        disagreement = bool(lbl != supervised) if lda else None
+        lda_switch = bool(supervised != full[i]) if held_out else None
+        record = {"plant_id": row["plant_id"], "leaf_id": int(row["leaf_id"])}
+        for name in ["stem_leaf_angle_deg", "projection_ratio", "rel_projected_area", "pitch_entropy_b12", "relative_height",
+                     "stem_rel_height", "norm_base_height", "far_end_height_diff", "far_dz_norm", "far_end_stem_dist",
+                     "projected_area_element", "surface_area",
+                     "quality_weight", "coverage_observed", "coverage_extrapolated", "tip_gain", "droop_ratio"]:
+            record[name] = float(row[name])
+        for name in ("support_far_area_fraction", "support_review_required",
+                     "midrib_gap_fraction", "midrib_review_required"):
+            record[name] = row.get(name)
+        record.update(
+            cluster_kmeans=CLASS_NAMES[lbl], cluster_kmeans_id=lbl,
+            cluster_kmeans_lopo_oof=CLASS_NAMES[oof] if has_folds else None,
+            lopo_switched=switched, distance_ratio_r=float(primary["distance_ratio"][i]),
+            ambiguous_r080=ambiguous, endpoint_sensitive=endpoint,
+            cluster_raw_kmeans=CLASS_NAMES[int(primary["raw_labels"][i])],
+            semantic_reassigned=bool(lbl != primary["raw_labels"][i]),
+            cluster_without_height=CLASS_NAMES[primary["morphology"][i]] if has_folds else None,
+            changed_by_height=bool(lbl != primary["morphology"][i]) if has_folds else None,
+            changed_by_height_weight=bool(lbl != primary["zero_height"][i]) if has_folds else None,
+            cluster_lda=CLASS_NAMES[supervised] if lda else None,
+            lda_prediction=("held_out" if held_out else "full") if lda else None,
+            lda_max_probability=float(probabilities[i].max()) if lda else None,
+            lda_lopo_switched=lda_switch, classifier_disagreement=disagreement,
+            classification_review_required=any((switched, ambiguous, endpoint, disagreement, lda_switch)),
+            pose_method=method, pose_class=CLASS_NAMES[supervised if method == "lda" else lbl],
+        )
+        records.append(record)
+    return records
+
+
+def write_results(output, records, report, chart):
+    output.mkdir(parents=True, exist_ok=True)
+    cls = output / "leaf_classifications.csv"
+    write_csv(cls, records)
+    plant_rows = []
+    for plant in sorted({r["plant_id"] for r in records}):
+        sub = [r for r in records if r["plant_id"] == plant]
+        counts = {c: sum(r["pose_class"] == c for r in sub) for c in CLASS_NAMES}
+        plant_rows.append({
+            "plant_id": plant, "leaf_count": len(sub), "pose_method": report["pose_method"],
+            **{f"n_{c}": n for c, n in counts.items()},
+            "n_ambiguous": sum(r["ambiguous_r080"] for r in sub),
+            "n_lopo_switched": sum(bool(r["lopo_switched"]) for r in sub),
+            "n_changed_by_height": sum(bool(r["changed_by_height"]) for r in sub),
+            "n_changed_by_height_weight": sum(bool(r["changed_by_height_weight"]) for r in sub),
+            "n_disagreement": sum(bool(r["classifier_disagreement"]) for r in sub),
+            "n_review": sum(r["classification_review_required"] for r in sub),
+            **{f"class_fraction_{c}": n / len(sub) for c, n in counts.items()},
+        })
+    write_csv(output / "plant_class_fractions.csv", plant_rows)
+    report["classification_sha256"] = sha256_file(cls)
+    report["n_review"] = sum(p["n_review"] for p in plant_rows)
+    report["n_disagreement"] = sum(p["n_disagreement"] for p in plant_rows) if report.get("lda") else None
     write_json(output / "classification_report.json", report)
-    make_diagnostics(output, primary, report["ablation"], sensitivity, rows)
-    print(f"Saved {len(rows)} leaves / {len(plant_rows)} plants to {output}", flush=True)
+    method = "四因素收缩 LDA" if report["pose_method"] == "lda" else "五因素 K-means"
+    header = (f"<h1>叶姿分类 · {method}</h1>"
+              f"<p>{len(plant_rows)} 株，{len(records)} 片叶，分类待复核 {report['n_review']} 片。</p>")
+    if report.get("lda"):
+        header += (f"<p>逐叶表中，K-means 与 LDA 的分类有 {report['n_disagreement']} 片不同。"
+                   "这里采用整个训练批次拟合的 K-means 原型。</p>")
+    if report.get("manual_comparison"):
+        header += "<h2>整株留出预测与人工标签对照</h2>"
+        for name, result in report["manual_comparison"].items():
+            header += (f"<p>{name} · 与人工标注一致 {result['correct']} / {len(records)}"
+                       f" · Macro F1 {result['macro_f1']:.4f} · 平衡准确率 {result['balanced_accuracy']:.4f}</p>")
+        paired = report["paired_holdout"]
+        header += (f"<p>同一片叶上，两法均与人工标注一致 {paired['both_match']} 片，"
+                   f"仅 K-means 一致 {paired['kmeans_only']} 片，仅 LDA 一致 {paired['lda_only']} 片，"
+                   f"两法均不一致 {paired['neither_match']} 片。</p>")
+        if paired["unmatched_leaves"]:
+            keys = "、".join(f"{escape(r['plant_id'])} 叶 {r['leaf_id']}" for r in paired["unmatched_leaves"])
+            header += f"<p>两法均与人工标注不符的叶片为 {keys}。</p>"
+    if chart:
+        ensure_plotly_js(output)
+    (output / "classification_analysis.html").write_text(
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>叶姿分类</title>'
+        '<body style="font:16px system-ui;margin:3%">' + header + chart + '</body></html>', encoding="utf-8")
+
+
+def run(traits_csv, output, seed=42, height_weight=DEFAULT_HEIGHT_WEIGHT,
+        far_height_diff_weight=DEFAULT_FAR_HEIGHT_DIFF_WEIGHT, *, classifier="kmeans",
+        manual_labels=None, model_report=None):
+    """默认保留 K-means 分类，可选训练或复用四因素收缩 LDA。"""
+    if classifier not in ("kmeans", "lda") or (manual_labels and model_report):
+        raise ValueError("Choose one classifier and at most one source of training data")
+    if classifier == "lda" and not (manual_labels or model_report):
+        raise ValueError("--classifier lda requires --manual-labels or --model-report")
+    t0 = time.time()
+    meta = traits_metadata(traits_csv)
+    rows = load_traits(traits_csv)
+    plants = np.array([r["plant_id"] for r in rows])
+    chart = ""
+    if model_report:
+        saved = read_report(model_report)
+        if not saved.get("primary_model") or (classifier == "lda" and not saved.get("lda")):
+            raise ValueError("Training report is missing the requested model")
+        primary_model = saved["primary_model"]
+        labels, raw, ratio = predict_prototypes(feature_matrix(rows), plants, primary_model)
+        primary = {"full_labels": labels, "raw_labels": raw, "distance_ratio": ratio}
+        report = {"primary_model": primary_model, "lda": saved.get("lda"),
+                  "model_report_sha256": sha256_file(model_report)}
+        seed = saved.get("seed", seed)
+    else:
+        y = load_labels(rows, manual_labels) if manual_labels else None
+        primary, report = fit_kmeans(rows, plants, seed, height_weight, far_height_diff_weight)
+        chart = make_diagnostics(primary, report["ablation"], report["height_weight_sensitivity"], rows)
+        if manual_labels:
+            report["lda"] = train_lda(rows, y, manual_labels)
+            report["manual_comparison"] = {}
+            for name, result in (("K-means", metrics(y, np.eye(3)[primary["oof_labels"]])),
+                                 ("LDA", report["lda"]["oof_metrics"])):
+                report["manual_comparison"][name] = {
+                    "correct": int(np.trace(result["confusion_matrix"])),
+                    **{k: result[k] for k in ("accuracy", "macro_f1", "balanced_accuracy", "confusion_matrix")},
+                }
+    records = class_records(rows, primary, report.get("lda"), classifier)
+    if manual_labels:
+        report["paired_holdout"] = paired_holdout(records, y)
+    sources = ["src/maize_leaf/classification.py", "src/maize_leaf/supervised.py",
+               "scripts/classify_leaf_pose.py"]
+    selected = np.array([CLASS_NAMES.index(r["pose_class"]) for r in records])
+    report.update({
+        "schema_version": "leaf_pose_v5", "pose_method": classifier,
+        "traits_csv": recorded_path(traits_csv, ROOT),
+        "traits_sha256": sha256_file(traits_csv), "models_sha256": meta.get("models_sha256"),
+        "source_sha256": {s: sha256_file(ROOT / s) for s in sources},
+        "versions": {"python": sys.version.split()[0], "numpy": np.__version__, "scipy": scipy.__version__},
+        "seed": seed, "n_plants": len(set(plants)), "n_leaves": len(rows),
+        "height_distribution_descriptive": height_distribution(selected, np.array([r["relative_height"] for r in rows])),
+        "elapsed_s": round(time.time() - t0, 2),
+    })
+    write_results(Path(output), records, report, chart)
+    print(f"Saved {len(rows)} leaves / {len(set(plants))} plants to {output} ({classifier})", flush=True)
     return report
 
 
 def main():
-    # 解析命令行参数（默认读取 outputs/phenotypes_v2，输出至 outputs/classification_v2）
-    """解析五因素分类、留一株验证及敏感性分析参数。"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--traits-csv", type=Path, default=ROOT / "outputs/phenotypes_v2/leaf_traits.csv", help="阶段 2 逐叶表型 CSV 路径")
-    parser.add_argument("--output", type=Path, default=ROOT / "outputs/classification_v2", help="分类结果与诊断页输出目录")
+    parser.add_argument("--run-dir", type=Path, help="批次目录，读取 traits，写入 classes")
+    parser.add_argument("--traits-csv", type=Path, help="阶段 2 逐叶表型 CSV")
+    parser.add_argument("--output", type=Path, help="分类输出目录")
+    parser.add_argument("--classifier", choices=("kmeans", "lda"), default="kmeans")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--manual-labels", type=Path, help="整批人工标签 CSV，启用 LDA 对照")
+    source.add_argument("--model-report", type=Path, help="复用已保存的 classification_report.json 预测新批次")
     parser.add_argument("--seed", type=int, default=42, help="K-means++ 与置换检验随机种子")
     parser.add_argument("--height-weight", type=float, default=DEFAULT_HEIGHT_WEIGHT,
                         help="标准化后相对着生高度的平方距离权重（设为 0 表示屏蔽高度特征）")
     parser.add_argument("--far-height-diff-weight", type=float, default=DEFAULT_FAR_HEIGHT_DIFF_WEIGHT,
                         help="标准化后离茎最远端相对叶基高度差的平方距离权重（设为 0 表示屏蔽该特征）")
     args = parser.parse_args()
-    run(args.traits_csv, args.output, args.seed, args.height_weight, args.far_height_diff_weight)
+    traits = stage_path(args.run_dir, args.traits_csv, "traits/leaf_traits.csv", ROOT / "outputs/phenotypes_v2/leaf_traits.csv")
+    output = stage_path(args.run_dir, args.output, "classes", ROOT / "outputs/classification_v2")
+    run(traits, output, args.seed, args.height_weight, args.far_height_diff_weight,
+        classifier=args.classifier, manual_labels=args.manual_labels, model_report=args.model_report)
 
 
 if __name__ == "__main__":

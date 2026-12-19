@@ -37,6 +37,33 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(len(surface["region_facecolors"]), 1)
         json.dumps(payload, allow_nan=False)
 
+    def test_lda_colors_keep_scores_and_distinct_midrib_segments(self):
+        scene = self.scene()
+        item = scene["leaves"][0]
+        item["traits"].update(midrib_gap_fraction=.12, midrib_review_required=True)
+        item["midrib_gaps"] = [item["midrib"][:2], item["midrib"][1:]]
+        classes = {("p1", 2): {"cluster_kmeans": "drooping", "cluster_lda": "expanded",
+                               "pose_class": "expanded", "pose_method": "lda"}}
+        index = {("p1", 2): {"leaf_index_il": 80., "class_switch_rate": .46}}
+        payload = viewer.scene_to_plotly_payload(scene, classes, "lda", leaf_indices=index)
+        self.assertEqual(payload["info"]["class_counts"]["expanded"], 1)
+        leaf = payload["info"]["leaves"][0]
+        self.assertTrue(leaf["midrib_review_required"])
+        self.assertEqual(leaf["midrib_gap_fraction"], .12)
+        gaps = [t for t in payload["traces"] if t.get("line", {}).get("color") == "#dc2626"]
+        self.assertEqual(len(gaps), 2)
+        self.assertTrue(all(t["group"] == "midrib" and t["leaf_id"] == 2 for t in gaps))
+        surface = next(t for t in payload["traces"] if t["group"] == "surface")
+        self.assertEqual(surface["pose_class"], "expanded")
+        self.assertIn("46.0%", surface["hovertext"])
+        self.assertIn("I_L=80.0", surface["hovertext"])
+        self.assertEqual(len(item["midrib"]), 3)
+
+    def test_missing_midrib_measurement_is_not_reported_as_zero(self):
+        info = viewer.scene_to_plotly_payload(self.scene())["info"]["leaves"][0]
+        self.assertIsNone(info["midrib_gap_fraction"])
+        self.assertIsNone(info["midrib_review_required"])
+
     def test_offline_template_escapes_script_end_and_has_no_unfilled_tokens(self):
         """检查离线 JSON 防止提前结束脚本且模板占位符已填充。"""
         html = viewer.viewer_page({"label": "</script>"}, offline=True)
@@ -89,6 +116,14 @@ class ViewerTests(unittest.TestCase):
         self.assertNotIn("theta_delta_deg", lidx[("p1", 2)])
         json.dumps(payload, allow_nan=False)
         self.assertEqual(viewer.load_ideotype_indices(ROOT / ".cache/nonexistent_index_dir"), ({}, {}))
+
+    def test_manual_review_links_only_point_to_exported_leaves(self):
+        rows = [{"plant_id": pid, "leaf_id": lid} for pid, lid in [("p&1", 2), ("p&1", 3), ("p2", 2)]]
+        self.assertEqual(viewer._manual_review_card(rows, {}), "")
+        html = viewer._manual_review_card(rows, {"p&1": [2]})
+        self.assertEqual(html.count("<a "), 1)
+        self.assertIn('href="plant_p%261.html?leaf=2"', html)
+        self.assertIn("p&amp;1 · 叶 2", html)
 
     def test_offline_reports_are_local_and_optional(self):
         with tempfile.TemporaryDirectory() as temp:

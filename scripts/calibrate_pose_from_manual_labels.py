@@ -16,7 +16,6 @@ import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
-import hashlib
 import itertools
 import json
 from pathlib import Path
@@ -30,17 +29,15 @@ from scipy.spatial.distance import cdist
 from scipy.stats import f_oneway, kruskal
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".vendor")]
+from maize_leaf.batch import experiment_paths, recorded_path  # noqa: E402
+from maize_leaf.io import read_csv, sha256_file  # noqa: E402
 from maize_leaf.classification import (  # noqa: E402
     DEFAULT_POSE_POLICY, PRIMARY_FEATURES, KMeansModel, RobustScaler,
     adjusted_rand_index, contextual_predict, fit_and_anchor,
     normalized_mutual_info, semantic_anchor_order,
 )
 
-OUT = ROOT / "outputs/manual_calibration_2026-11-27"
-INPUTS = ["outputs/manual_labels/leaf_pose_manual_labels_template.csv",
-          "outputs/phenotypes_v2/leaf_traits.csv",
-          "outputs/classification_v2/leaf_classifications.csv"]
 SEED = 2026
 GAMMAS = (0, .25, .5, .75, 1., 1.5, 2., 3.)
 LEVELS = (0., .25, .5, 1., 2., 4.)
@@ -56,17 +53,12 @@ CANDIDATES = ["projection_ratio", "droop_ratio", "tip_gain", "norm_base_height",
               "far_end_height_diff", "far_end_stem_dist"]
 
 
-def read_csv(path):
-    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
-        return list(csv.DictReader(stream))
-
-
 def key(row):
     return row["plant_id"].removeprefix("plant_"), int(row["leaf_id"])
 
 
-def load_data():
-    manual, traits, baseline = [read_csv(ROOT / p) for p in INPUTS]
+def load_data(inputs):
+    manual, traits, baseline = [read_csv(p) for p in inputs]
     for rows in (manual, traits, baseline):
         assert len(rows) == len({key(r) for r in rows}) == 90
     tm, bm = {key(r): r for r in traits}, {key(r): r for r in baseline}
@@ -566,12 +558,17 @@ def validate_report(report, y):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument("--run-dir", type=Path, help="批次目录，实验结果保存在 manual_calibration 下")
+    parser.add_argument("--manual-labels", type=Path, help="90 片叶的人工标签表")
+    parser.add_argument("--output", type=Path, help="另存实验结果，不改变批次输入")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be positive")
     start = time.perf_counter()
-    hashes = {p: hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in INPUTS}
-    rows, x, y, plants = load_data()
+    inputs, out = experiment_paths(ROOT, args.run_dir, args.manual_labels, baseline=True)
+    out = args.output or out
+    hashes = {recorded_path(p, ROOT): sha256_file(p) for p in inputs}
+    rows, x, y, plants = load_data(inputs)
     print("90 leaves / 14 plants; label counts [6, 74, 10]; starting grouped searches", flush=True)
     jobs = [(x, y, plants, p) for p in [None] + sorted(set(plants))]
     results = {}
@@ -719,25 +716,25 @@ def main():
                   selection_evaluation_counts={str(p): r["evaluations"] for p, r in results.items()},
                   workers=args.workers)
     for p, digest in hashes.items():
-        assert hashlib.sha256((ROOT/p).read_bytes()).hexdigest() == digest
+        assert sha256_file(ROOT / p) == digest
     report["runtime_seconds"] = time.perf_counter()-start
     report["runtime_target_180_seconds_met"] = report["runtime_seconds"] <= 180
     validate_report(report, y)
-    OUT.mkdir(parents=True, exist_ok=True)
-    write_csv(OUT/"model_comparison.csv", comparison)
-    write_csv(OUT/"feature_discriminability.csv", features)
-    write_csv(OUT/"disagreements_baseline.csv", disagreements)
-    write_csv(OUT/"best_model_predictions.csv", prediction_rows)
-    (OUT/"summary.md").write_text(make_summary(report), encoding="utf-8")
-    (OUT/"calibration_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+"\n", encoding="utf-8")
+    out.mkdir(parents=True, exist_ok=True)
+    write_csv(out/"model_comparison.csv", comparison)
+    write_csv(out/"feature_discriminability.csv", features)
+    write_csv(out/"disagreements_baseline.csv", disagreements)
+    write_csv(out/"best_model_predictions.csv", prediction_rows)
+    (out/"summary.md").write_text(make_summary(report), encoding="utf-8")
+    (out/"calibration_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+"\n", encoding="utf-8")
     # Re-open every artifact, checking row counts and JSON serialization as delivered.
-    delivered = json.loads((OUT/"calibration_report.json").read_text(encoding="utf-8"))
+    delivered = json.loads((out/"calibration_report.json").read_text(encoding="utf-8"))
     validate_report(delivered, y)
-    assert len(read_csv(OUT/"best_model_predictions.csv")) == 90
-    assert len(read_csv(OUT/"feature_discriminability.csv")) == 11
-    assert len(read_csv(OUT/"model_comparison.csv")) == len(models)*3
-    assert len(read_csv(OUT/"disagreements_baseline.csv")) == int(np.sum(baseline != y))
-    assert (OUT/"summary.md").read_text(encoding="utf-8").strip()
+    assert len(read_csv(out/"best_model_predictions.csv")) == 90
+    assert len(read_csv(out/"feature_discriminability.csv")) == 11
+    assert len(read_csv(out/"model_comparison.csv")) == len(models)*3
+    assert len(read_csv(out/"disagreements_baseline.csv")) == int(np.sum(baseline != y))
+    assert (out/"summary.md").read_text(encoding="utf-8").strip()
     print(f"Verified six artifacts; {len(models)} variants; {report['runtime_seconds']:.1f}s wall time", flush=True)
 
 

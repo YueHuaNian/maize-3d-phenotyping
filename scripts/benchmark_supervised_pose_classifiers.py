@@ -1,10 +1,11 @@
 """Sequential NumPy/SciPy benchmark with strictly plant-grouped nested LOPO.
 
 Run: .venv/Scripts/python.exe scripts/benchmark_supervised_pose_classifiers.py
-Only this script and the supervised_benchmark output directory are writable.
+Use --run-dir to compare models against the same batch as the primary pipeline.
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 
@@ -14,7 +15,6 @@ for _variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 from collections import Counter
 import csv
-import hashlib
 import itertools
 import json
 from pathlib import Path
@@ -26,14 +26,13 @@ from scipy.optimize import minimize
 from scipy.special import expit, log_expit, logsumexp
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-from maize_leaf.classification import (  # noqa: E402
-    RobustScaler, adjusted_rand_index, normalized_mutual_info,
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / ".vendor")]
+from maize_leaf.batch import experiment_paths, recorded_path  # noqa: E402
+from maize_leaf.io import read_csv, sha256_file  # noqa: E402
+from maize_leaf.supervised import (  # noqa: E402
+    FitCache, fit_lda, metrics, objective, probability_check,
 )
 
-OUT = ROOT / "outputs/manual_calibration_2026-11-27/supervised_benchmark"
-INPUTS = ["outputs/manual_labels/leaf_pose_manual_labels_template.csv",
-          "outputs/phenotypes_v2/leaf_traits.csv"]
 SEED = 2026
 CS = (.05, .1, .25, .5, 1., 2., 5., 10.)
 ALPHAS = (0., .25, .5, .75, 1.)
@@ -63,17 +62,12 @@ def specs():
     return result
 
 
-def read_csv(path):
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        return list(csv.DictReader(stream))
-
-
 def leaf_key(row):
     return row["plant_id"].removeprefix("plant_"), int(row["leaf_id"])
 
 
-def load_data():
-    manual, traits = [read_csv(ROOT / p) for p in INPUTS]
+def load_data(inputs):
+    manual, traits = [read_csv(p) for p in inputs]
     assert len(manual) == len(traits) == 90
     indexed = {leaf_key(r): r for r in traits}
     assert len(indexed) == len({leaf_key(r) for r in manual}) == 90
@@ -97,45 +91,6 @@ def load_data():
                 for name, fields in FEATURES.items()}
     assert all(np.isfinite(x).all() for x in matrices.values())
     return rows, matrices, y, plants
-
-
-def probability_check(p):
-    p = np.asarray(p)
-    assert p.ndim == 2 and p.shape[1] == 3 and np.isfinite(p).all()
-    assert (p >= 0).all() and (p <= 1).all()
-    assert np.allclose(p.sum(axis=1), 1., rtol=0, atol=1e-12)
-
-
-def metrics(y, p):
-    probability_check(p)
-    pred = p.argmax(axis=1)
-    cm = np.zeros((3, 3), dtype=int)
-    np.add.at(cm, (y, pred), 1)
-    actual, guessed, tp = cm.sum(axis=1), cm.sum(axis=0), np.diag(cm)
-    precision = np.divide(tp, guessed, out=np.zeros(3), where=guessed > 0)
-    recall = np.divide(tp, actual, out=np.zeros(3), where=actual > 0)
-    f1 = np.divide(2*tp, actual+guessed, out=np.zeros(3), where=actual+guessed > 0)
-    n = len(y)
-    accuracy = tp.sum()/n
-    chance = actual @ guessed / n**2
-    distance = (np.arange(3)[:, None] - np.arange(3)[None, :])**2
-    qden = np.sum(distance * np.outer(actual, guessed)/n)
-    clipped = np.clip(p, 1e-12, 1-1e-12)
-    clipped /= clipped.sum(axis=1, keepdims=True)
-    return dict(accuracy=float(accuracy), balanced_accuracy=float(recall.mean()),
-                macro_f1=float(f1.mean()), weighted_f1=float(f1 @ actual/n),
-                per_class_precision=precision.tolist(), per_class_recall=recall.tolist(),
-                per_class_f1=f1.tolist(), cohen_kappa=float((accuracy-chance)/(1-chance))
-                if chance < 1 else 1.,
-                quadratic_weighted_kappa=float(1-np.sum(distance*cm)/qden) if qden else 1.,
-                ari=adjusted_rand_index(y, pred), nmi=normalized_mutual_info(y, pred),
-                confusion_matrix=cm.tolist(),
-                multiclass_log_loss=float(-np.log(clipped[np.arange(n), y]).mean()),
-                multiclass_brier_score=float(np.mean(np.sum((p-np.eye(3)[y])**2, axis=1))))
-
-
-def objective(m):
-    return m["macro_f1"], m["balanced_accuracy"], m["cohen_kappa"], -m["multiclass_log_loss"]
 
 
 def sample_weights(y, alpha):
@@ -186,25 +141,7 @@ def fit_model(z, y, spec, diagnostics):
     n, d = z.shape
     family = spec["family"]
     if family == "lda":
-        means = np.array([z[y == c].mean(axis=0) for c in range(3)])
-        residual = z-means[y]
-        pooled = residual.T @ residual/(n-3)
-        lam = spec["lambda"]
-        covariance = (1-lam)*pooled+lam*np.diag(np.diag(pooled))
-        # Fixed numerical ridge only, never selected with labels.
-        regularized = covariance + np.eye(d)*1e-10
-        inverse = np.linalg.pinv(regularized)
-        counts = np.bincount(y, minlength=3)
-        priors = counts.astype(float)**spec["tau"]
-        priors /= priors.sum()
-        coef = means @ inverse
-        intercept = -.5*np.sum(coef*means, axis=1)+np.log(priors)
-        diagnostics["lda_fits"] += 1
-        return dict(family=family, coefficients_standardized=coef.tolist(),
-                    intercepts=intercept.tolist(), class_means_standardized=means.tolist(),
-                    pooled_covariance=pooled.tolist(), shrunk_covariance=covariance.tolist(),
-                    inverse_regularized_covariance=inverse.tolist(), numerical_ridge=1e-10,
-                    class_priors=priors.tolist())
+        return fit_lda(z, y, spec, diagnostics)
     weights = sample_weights(y, spec["alpha"])
     if family == "logreg":
         fun = softmax_loss
@@ -254,50 +191,6 @@ def predict_model(model, z):
     p = np.exp(logp-logsumexp(logp, axis=1, keepdims=True))
     probability_check(p)
     return p
-
-
-class FitCache:
-    """Reuse identical training subsets; predictions never affect fitting.
-
-    A pair-excluded fit can serve both directions of an inner LOPO pair.
-    Predictions for unused rows are discarded before candidate evaluation.
-    """
-
-    def __init__(self, x, y, plants):
-        self.x, self.y, self.plants = x, y, plants
-        self.scaled, self.fits = {}, {}
-        self.diagnostics = Counter()
-
-    def get(self, ids, spec):
-        ids = tuple(sorted(int(i) for i in ids))
-        key = (ids, json.dumps(spec, sort_keys=True))
-        if ids not in self.scaled:
-            scaler = RobustScaler().fit(self.x[list(ids)])
-            self.scaled[ids] = scaler, scaler.transform(self.x)
-        if key not in self.fits:
-            scaler, z = self.scaled[ids]
-            model = fit_model(z[list(ids)], self.y[list(ids)], spec, self.diagnostics)
-            self.fits[key] = predict_model(model, z), model
-        return self.fits[key]
-
-    def select(self, ids, candidates, cross_validate):
-        ids = np.asarray(ids, dtype=int)
-        if cross_validate:
-            folds = [(ids[self.plants[ids] != p], ids[self.plants[ids] == p])
-                     for p in sorted(set(self.plants[ids]))]
-        else:
-            folds = [(ids, ids)]
-        scores = []
-        for spec in candidates:
-            p = np.empty((len(self.y), 3))
-            for train, test in folds:
-                if cross_validate:
-                    assert not set(self.plants[train]) & set(self.plants[test])
-                p[test] = self.get(train, spec)[0][test]
-            scores.append(objective(metrics(self.y[ids], p[ids])))
-        # max chooses the first candidate on exact ties: declared grid order.
-        winner = max(range(len(candidates)), key=lambda i: scores[i])
-        return candidates[winner], scores[winner]
 
 
 def consensus(folds):
@@ -362,11 +255,17 @@ def winner_parameters(cache, ids, spec, fields):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", type=Path, help="批次目录，实验结果保存在 manual_calibration 下")
+    parser.add_argument("--manual-labels", type=Path, help="90 片叶的人工标签表")
+    parser.add_argument("--output", type=Path, help="另存实验结果，不改变批次输入")
+    args = parser.parse_args()
     started = time.perf_counter()
     np.random.seed(SEED)
-    OUT.mkdir(exist_ok=True)
-    hashes = {p: hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in INPUTS}
-    rows, matrices, y, plants = load_data()
+    inputs, out = experiment_paths(ROOT, args.run_dir, args.manual_labels, baseline=False)
+    out = args.output or out
+    hashes = {recorded_path(p, ROOT): sha256_file(p) for p in inputs}
+    rows, matrices, y, plants = load_data(inputs)
     all_ids = np.arange(len(y))
     checks = gradient_checks()
     results, caches = {}, {}
@@ -376,7 +275,7 @@ def main():
         assert len(set(plants[train])) == 13 and not set(plants[train]) & set(plants[test])
         outer_folds.append((plant, train, test))
     for feature_name, x in matrices.items():
-        cache = caches[feature_name] = FitCache(x, y, plants)
+        cache = caches[feature_name] = FitCache(x, y, plants, fit_model, predict_model)
         for model_name, candidates in specs().items():
             name = feature_name+"__"+model_name
             full_spec, full_score = cache.select(all_ids, candidates, False)
@@ -514,19 +413,20 @@ def main():
     lines += ["", f"共错分 {wrong}/90 片。",
               "结论适用于本批人工标签。外层 OOF 用于比较 24 组方案，最终冠军仍需独立植株验证；小类仅 6/10 片。",
               "完整指标、72 组预测与概率、训练/验证索引、逐折参数和冠军全量系数见 benchmark_report.json。", "",
-              "复现：`.venv/Scripts/python.exe scripts/benchmark_supervised_pose_classifiers.py`。"]
+              "用同一批次和标签运行 `scripts/benchmark_supervised_pose_classifiers.py` 可复现。"]
     for path, digest in hashes.items():
-        assert hashlib.sha256((ROOT/path).read_bytes()).hexdigest() == digest
+        assert sha256_file(ROOT / path) == digest
     report["runtime_seconds"] = time.perf_counter()-started
-    (OUT/"benchmark_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2,
+    out.mkdir(parents=True, exist_ok=True)
+    (out/"benchmark_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2,
                                                       allow_nan=False, default=serializable)+"\n", encoding="utf-8")
-    write_csv(OUT/"model_comparison.csv", comparison)
-    write_csv(OUT/"winner_predictions.csv", prediction_rows)
-    (OUT/"summary.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
+    write_csv(out/"model_comparison.csv", comparison)
+    write_csv(out/"winner_predictions.csv", prediction_rows)
+    (out/"summary.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
     # Verify actual serialized artifacts, not just in-memory objects.
-    saved = json.loads((OUT/"benchmark_report.json").read_text(encoding="utf-8"))
-    assert len(saved["models"]) == 24 and len(read_csv(OUT/"model_comparison.csv")) == 72
-    assert len(read_csv(OUT/"winner_predictions.csv")) == 90
+    saved = json.loads((out/"benchmark_report.json").read_text(encoding="utf-8"))
+    assert len(saved["models"]) == 24 and len(read_csv(out/"model_comparison.csv")) == 72
+    assert len(read_csv(out/"winner_predictions.csv")) == 90
     for r in saved["models"].values():
         assert len(r["outer_folds"]) == 14 and all(len(f["inner_folds"]) == 13 for f in r["outer_folds"])
         for scope in SCOPES:

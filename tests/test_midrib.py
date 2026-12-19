@@ -104,3 +104,6 @@ class MidribTests(unittest.TestCase):
             result = midrib_support(scale * xyz, scan, .01 * scale)
             self.assertAlmostEqual(result["midrib_gap_fraction"], .50)
             self.assertAlmostEqual(result["midrib_max_distance"], .20 * scale)
+            self.assertEqual(len(result["midrib_gaps_xyz"]), 2)
+            np.testing.assert_allclose(result["midrib_gaps_xyz"][0], xyz[1:4] * scale)
+            np.testing.assert_allclose(result["midrib_gaps_xyz"][1], xyz[5:8] * scale)

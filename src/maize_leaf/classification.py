@@ -4,9 +4,10 @@ Weighted leaf pose clustering with morphology features, relative insertion heigh
 
 Mathematical components (pure NumPy/SciPy, zero extra dependencies):
   - Primary vector: [stem_leaf_angle_deg, rel_projected_area, pitch_entropy_b12,
-    relative_height, far_end_height_diff].
+    relative_height, far_dz_norm].
     relative_height is leaf-base height normalized by the observed stem extent.
-    far_end_height_diff is z_far - z_base for the leaf surface point farthest from the stem.
+    far_dz_norm is the height difference between the farthest leaf surface point and the
+    leaf base, divided by observed leaf length and clipped to [-1, 1].
   - RobustScaler: x_tilde = (x - median(x)) / IQR(x), fitted strictly on training plants inside LOPO.
   - Classifier: K-means++ (Arthur & Vassilvitskii 2007; k=3, n_init=50, max_iter=500, seed=42).
   - Post-hoc semantic anchoring (never feeds back into clustering):
@@ -30,8 +31,9 @@ PRIMARY_FEATURES = [
     "relative_height",
     "far_dz_norm",
 ]
-DEFAULT_HEIGHT_WEIGHT = 1.0  # 初始平方距离权重，尚未标定为生物学常数。
-DEFAULT_FAR_HEIGHT_DIFF_WEIGHT = 1.0  # 初始平方距离权重，尚未标定为生物学常数。
+# 两项权重作用于标准化后的平方距离，设为 0 可单独屏蔽对应特征。
+DEFAULT_HEIGHT_WEIGHT = 1.0
+DEFAULT_FAR_HEIGHT_DIFF_WEIGHT = 1.0
 DEFAULT_POSE_POLICY = {"compact_max_relative_area": 0.5, "apical_height_span": 0.15,
                        "endpoint_distance_ratio": 2 / 3}
 ABLATION_MODELS = {
@@ -61,10 +63,7 @@ class RobustScaler:
         X = np.asarray(X, dtype=float)
         if X.ndim != 2 or not len(X) or not np.all(np.isfinite(X)):
             raise ValueError("Features must be a non-empty finite 2D matrix")
-        weights = np.ones(X.shape[1]) if self.feature_weights is None else np.asarray(self.feature_weights, dtype=float)
-        if weights.shape != (X.shape[1],) or not np.all(np.isfinite(weights)) or np.any(weights < 0) or not np.any(weights > 0):
-            raise ValueError("Feature weights must match columns and be finite, nonnegative, and not all zero")
-        self.multiplier_ = np.sqrt(weights)
+        self._set_weights(X.shape[1])
         self.median_ = np.median(X, axis=0)
         q75 = np.quantile(X, 0.75, axis=0)
         q25 = np.quantile(X, 0.25, axis=0)
@@ -72,6 +71,24 @@ class RobustScaler:
         std = np.std(X, axis=0)
         self.scale_ = np.where(iqr > 1e-12, iqr, np.where(std > 1e-12, std, 1.0))
         return self
+
+    def _set_weights(self, n):
+        weights = np.ones(n) if self.feature_weights is None else np.asarray(self.feature_weights, dtype=float)
+        if weights.shape != (n,) or not np.all(np.isfinite(weights)) or np.any(weights < 0) or not np.any(weights > 0):
+            raise ValueError("Feature weights must match columns and be finite, nonnegative, and not all zero")
+        self.multiplier_ = np.sqrt(weights)
+
+    @classmethod
+    def from_parameters(cls, median, scale, weights):
+        scaler = cls(weights)
+        scaler.median_ = np.asarray(median, dtype=float)
+        scaler.scale_ = np.asarray(scale, dtype=float)
+        if (scaler.median_.shape != (len(weights),) or not np.isfinite(scaler.median_).all()
+                or scaler.scale_.shape != scaler.median_.shape or (scaler.scale_ <= 0).any()
+                or not np.isfinite(scaler.scale_).all()):
+            raise ValueError("Invalid saved scaler")
+        scaler._set_weights(len(weights))
+        return scaler
 
     def transform(self, X):
         """使用已经拟合的尺度参数变换输入特征。"""
@@ -304,7 +321,7 @@ def contextual_predict(model, Z, X_raw, plant_ids, feature_names, policy):
 
     Apply explicit expert-guided endpoint semantics to globally learned prototypes.
 
-    Compact candidates must be small apical leaves, rather than all low-angle leaves.
+    Compact candidates must pass both the relative area and apical height tests.
     Endpoint assignments require a clear distance margin; transitions are expanded.
     There are no per-plant quotas and no requirement that any class occur in a plant.
     """
@@ -314,7 +331,7 @@ def contextual_predict(model, Z, X_raw, plant_ids, feature_names, policy):
     if not policy:
         return raw, raw, ratio
     if not set(PRIMARY_FEATURES).issubset(feature_names):
-        raise ValueError("Contextual policy requires all four primary features")
+        raise ValueError("Contextual policy requires all five primary features")
     area = np.asarray(X_raw)[:, feature_names.index("rel_projected_area")]
     height = np.asarray(X_raw)[:, feature_names.index("relative_height")]
     plants = np.asarray(plant_ids)
@@ -330,6 +347,28 @@ def contextual_predict(model, Z, X_raw, plant_ids, feature_names, policy):
     labels[(raw == 0) & eligible & (compact_margin <= policy["endpoint_distance_ratio"])] = 0
     labels[(raw == 2) & (droop_margin <= policy["endpoint_distance_ratio"])] = 2
     return labels, raw, ratio
+
+
+def feature_matrix(rows, features=PRIMARY_FEATURES):
+    return np.asarray([[float(row[f]) for f in features] for row in rows], dtype=float)
+
+
+def predict_prototypes(x, plants, spec, *, refit_seed=None):
+    """复用报告中的缩放参数和原型，或在同一组扰动观测上重拟合。"""
+    if spec.get("features") != PRIMARY_FEATURES or not np.isfinite(x).all():
+        raise ValueError("Expected the five finite features in the recorded order")
+    weights = spec["feature_distance_weights"]
+    if refit_seed is None:
+        scaler = RobustScaler.from_parameters(spec["scaler_median"], spec["scaler_iqr"], weights)
+        model = KMeansModel()
+        model.centers_ = np.asarray(spec["centers_weighted_scaled"], dtype=float)
+        if (model.centers_.shape != (3, len(PRIMARY_FEATURES)) or not np.isfinite(model.centers_).all()
+                or len(weights) != len(PRIMARY_FEATURES)):
+            raise ValueError("Invalid saved K-means prototypes or scaler")
+        z = scaler.transform(x)
+    else:
+        _, model, z, _ = fit_and_anchor(x, PRIMARY_FEATURES, refit_seed, weights)
+    return contextual_predict(model, z, x, plants, PRIMARY_FEATURES, spec["decision_policy"])
 
 
 def lopo_validate(X_raw, plant_ids, feature_names, seed=42, n_perm=200, feature_weights=None,
