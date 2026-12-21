@@ -4,7 +4,6 @@ Analytical mathematical verification tests for V2.0 Stage D traits and normal en
 import unittest
 from unittest.mock import Mock, patch
 import numpy as np
-from scipy.interpolate import BSpline
 
 from maize_leaf.entropy import (
     equal_area_bin_centers,
@@ -15,7 +14,6 @@ from maize_leaf.entropy import (
 )
 from maize_leaf.geometry import fit_pspline_gcv
 from maize_leaf.traits import (
-    TraitWindowSamples,
     _basal_surface_tangent_from_grid,
     _fundamental_forms_from_grid,
     _smooth_arc_centerline,
@@ -174,25 +172,6 @@ class StageDMathTraitsTests(unittest.TestCase):
         for kwargs in ({"resolution": 0}, {"pixel_size": np.nan}, {"pixel_size": -0.1}):
             with self.assertRaises(ValueError):
                 rasterize_directional_exposure(*args, **kwargs)
-
-    def test_sensitivity_reuses_primary_windows_without_changing_reference(self):
-        with patch("maize_leaf.traits.surface_curvature_fundamental_forms") as curve, \
-             patch("maize_leaf.traits.basal_surface_stem_leaf_angle") as angle:
-            curve.side_effect = lambda m, margin_trim_frac: {
-                "mean_curvature_abs": margin_trim_frac, "willmore_bending_functional": 2 * margin_trim_frac,
-            }
-            angle.side_effect = lambda m, *s, basal_span_frac: {"stem_leaf_angle_deg": 100 * basal_span_frac}
-            for trim, span, calls in ((0.05, 0.15, 3), (0.08, 0.12, 4)):
-                windows = TraitWindowSamples()
-                curvature, basal = windows.measure(Mock(), (None, None, 1), trim, span)
-                self.assertEqual(curve.call_count, calls)
-                self.assertEqual(angle.call_count, calls)
-                self.assertEqual(curvature["mean_curvature_abs"], trim)
-                self.assertEqual(basal["stem_leaf_angle_deg"], 100 * span)
-                self.assertEqual(windows.angles, {0.05: [5.], 0.10: [10.], 0.15: [15.]})
-                self.assertEqual(windows.curvature[0.05]["willmore"], [0.10])
-                curve.reset_mock()
-                angle.reset_mock()
 
     def test_hemisphere_normal_entropy_bounds_and_sign_invariance(self):
         # 1. Flat horizontal surface with arbitrary +/- normal flips => entropy = 0.0

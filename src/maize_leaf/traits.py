@@ -28,7 +28,7 @@ from scipy.interpolate import BSpline
 from scipy.spatial import cKDTree
 
 from .entropy import (
-    model_pitch_entropies, normal_hemisphere_entropy, surface_grid_quadrature, triangle_normals_and_areas,
+    model_pitch_entropy, normal_hemisphere_entropy, surface_grid_quadrature, triangle_normals_and_areas,
 )
 from .geometry import MIDRIB_GAP_LIMIT, fit_pspline_gcv
 from .surface import MaizeLeafModel
@@ -617,33 +617,10 @@ def _combine_leaf_meshes(meshes):
     return np.vstack(vertices), np.vstack(faces), np.concatenate(ids)
 
 
-class TraitWindowSamples:
-    """在模型驻留内存时收集窗口对照值，只保留后续统计用的标量。"""
-
-    def __init__(self, trims=(0.025, 0.05, 0.10), spans=(0.05, 0.10, 0.15)):
-        self.curvature = {t: {"h_abs": [], "willmore": []} for t in trims}
-        self.angles = {s: [] for s in spans}
-
-    def measure(self, model, stem, margin_trim_frac, basal_span_frac):
-        """主窗口与对照窗口相同时，复用主表测量值。"""
-        curvature = surface_curvature_fundamental_forms(model, margin_trim_frac=margin_trim_frac)
-        basal = basal_surface_stem_leaf_angle(model, *stem, basal_span_frac=basal_span_frac)
-        for trim, values in self.curvature.items():
-            c = curvature if trim == margin_trim_frac else surface_curvature_fundamental_forms(
-                model, margin_trim_frac=trim,
-            )
-            values["h_abs"].append(c["mean_curvature_abs"])
-            values["willmore"].append(c["willmore_bending_functional"])
-        for span, values in self.angles.items():
-            b = basal if span == basal_span_frac else basal_surface_stem_leaf_angle(model, *stem, basal_span_frac=span)
-            values.append(b["stem_leaf_angle_deg"])
-        return curvature, basal
-
-
 def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_nv=31,
                              margin_trim_frac=0.05, basal_span_frac=0.15,
                              zbuf_resolution=360, envelope_bins=25,
-                             include_turtle46=True, turtle_resolution=160, *, window_samples=None):
+                             include_turtle46=True, turtle_resolution=160):
     """从单株冻结模型提取逐叶及整株几何表型。
 
     Extract all Stage D leaf-level and plant-level traits from one frozen plant output folder."""
@@ -656,8 +633,6 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         raise FileNotFoundError(f"No leaf_*_model.npz files under {leaves_dir}")
     stem_curve, stem_bounds, stem_z_sign, stem_sampled = load_stem_spline(plant_dir / "stem_centerline.json")
     stem = (stem_curve, stem_bounds, stem_z_sign)
-    if window_samples is None:
-        window_samples = TraitWindowSamples(trims=(), spans=())
 
     leaf_records = []
     plant_meshes = []
@@ -679,7 +654,8 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         # 第一组表型：姿态、基部叶面茎叶角、离茎最远端高度差与中脉曲率。
         pose = midrib_pose_and_curvature(model, *stem)
         far_end = far_end_height_diff(verts, stem_sampled, pose["base_z"])
-        curv, basal_ang = window_samples.measure(model, stem, margin_trim_frac, basal_span_frac)
+        curv = surface_curvature_fundamental_forms(model, margin_trim_frac=margin_trim_frac)
+        basal_ang = basal_surface_stem_leaf_angle(model, *stem, basal_span_frac=basal_span_frac)
 
         # 第二组表型：曲面面积、面元水平投影与单叶投影并集。
         normals, areas = triangle_normals_and_areas(verts, faces)
@@ -693,14 +669,12 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         self_overlap_ratio = max(0.0, 1.0 - leaf_union_area / max(proj_elem, 1e-12))
 
         # 第三组表型：独立的面积加权方向信息熵。
-        # 主要指标为纵向俯仰角香农熵，分箱数 B=6、12、24。
-        # 对照指标为三维等立体角半球法向熵，分箱数 B=12、24、48。
         if include_entropy:
-            (h_pit_b6, h_pit_b12, h_pit_b24), mean_pitch_deg = model_pitch_entropies(model, (6, 12, 24))
-            h_b12, h_b24, h_b48 = (normal_hemisphere_entropy(normals, areas, b) for b in (12, 24, 48))
+            h_pit_b12, mean_pitch_deg = model_pitch_entropy(model, 12)
+            h_b24 = normal_hemisphere_entropy(normals, areas, 24)
         else:
-            h_pit_b6 = h_pit_b12 = h_pit_b24 = mean_pitch_deg = float("nan")
-            h_b12 = h_b24 = h_b48 = float("nan")
+            h_pit_b12 = mean_pitch_deg = h_b24 = float("nan")
+
 
         af = t_json.get("area_fractions", {})
         cov_obs = float(af.get("observed", float("nan")))
@@ -760,12 +734,8 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
             "gaussian_curvature_abs": curv["gaussian_curvature_abs"],
             "willmore_bending_functional": curv["willmore_bending_functional"],
             "mean_pitch_deg": mean_pitch_deg,
-            "pitch_entropy_b6": h_pit_b6,
             "pitch_entropy_b12": h_pit_b12,
-            "pitch_entropy_b24": h_pit_b24,
-            "normal_entropy_b12": h_b12,
             "normal_entropy_b24": h_b24,
-            "normal_entropy_b48": h_b48,
         }
         leaf_records.append(rec)
 

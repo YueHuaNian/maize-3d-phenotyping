@@ -51,7 +51,7 @@ h2{font-size:14px;margin:0 0 8px}#featurePlot{height:250px;margin:-4px -6px}
 <button id="wholeBtn">清除选叶</button><label><input id="isolateLeaf" type="checkbox">仅看选中叶</label>
 <label>着色 <select id="colorBySel"><option value="kmeans">K-means</option><option value="lda">收缩 LDA</option><option value="region">观测 / 插值 / 外推</option></select></label>
 <label>类别 <select id="classFilter"><option value="all">全部类别</option><option value="convergent">紧缩</option><option value="expanded">舒展</option><option value="drooping">下垂</option></select></label>
-<label>复核 <select id="reviewFilter"><option value="all">全部叶片</option><option value="review">全部待复核</option><option value="gap">中脉缺口</option><option value="area">叶面支撑</option><option value="disagree">两法分歧</option><option value="lopo">留株换类</option><option value="switch">扰动换类</option></select></label>
+<label>复核 <select id="reviewFilter"><option value="all">全部叶片</option><option value="review">全部待复核</option><option value="gap">中脉缺口</option><option value="area">叶面支撑</option><option value="disagree">两法分歧</option><option value="lopo">留株换类</option></select></label>
 <button id="resetFilters">清除筛选</button>
 </div>
 <div class="toolbar">
@@ -120,7 +120,6 @@ function passes(l){
   case 'area':return l.support_review_required;
   case 'disagree':return r.classifier_disagreement;
   case 'lopo':return r.lopo_switched||r.lda_lopo_switched;
-  case 'switch':return idx?.class_switch_rate>0;
   case 'review':return idx?.review_required||l.support_review_required||l.midrib_review_required
     ||r.classification_review_required||r.ambiguous_r080||r.lopo_switched;
   default:return true;
@@ -303,13 +302,6 @@ function renderSidebar(visible){
       ['受光效率 S_light',fmt(pidx.s_light==null?null:100*pidx.s_light,1)],
       ['类别比例 S_comp',fmt(pidx.s_composition==null?null:100*pidx.s_composition,1)],
       ['叶均值 (角/投/熵/Δz)',[pidx.mean_s_angle,pidx.mean_s_proj,pidx.mean_s_entropy,pidx.mean_s_far_dz].map(v=>fmt(v==null?null:100*v,0)).join(' / ')],
-      ...(pidx.rank_p025!=null?[
-       [pidx.rank_scenario==='fixed'?'固定标签名次区间':'重新判类名次区间',pidx.rank_p025+'–'+pidx.rank_p975],
-       ['第一 / 前三频率',percent(pidx.top1_frequency)+' / '+percent(pidx.top3_frequency)]
-      ]:[]),
-      ...(pidx.most_influential_leaf!=null?[
-       ['逐叶留一影响最大','L'+pidx.most_influential_leaf+' · '+(pidx.score_delta_without_leaf>0?'+':'')+fmt(pidx.score_delta_without_leaf,2)+' 分']
-      ]:[])
      ].map(([k,v])=>'<span>'+k+'</span><b>'+esc(v)+'</b>').join('')+'</div>';
   }
  }
@@ -325,9 +317,6 @@ function renderSidebar(visible){
   ...(r.cluster_lda?[['K-means / LDA',ci(r.cluster_kmeans).zh+' / '+ci(r.cluster_lda).zh],
     ['LDA 预测方式',r.lda_prediction==='held_out'?'整株留出':'全量模型']]:[]),
   ...(r.cluster_kmeans_lopo_oof?[['K-means 整株留出',ci(r.cluster_kmeans_lopo_oof).zh]]:[]),
-  ...(meta.unmatched_leaves?.some(k=>k.plant_id===state.plant&&k.leaf_id===state.leaf)?
-     [['人工标注对照','两种留出预测均与人工标注不同']]:[]),
-  ...(lidx?.class_switch_rate!=null?[['扰动换类 / 重拟合换类',percent(lidx.class_switch_rate)+' / '+percent(lidx.refit_switch_rate)]]:[]),
   ...(lidx?.review_reasons?[['复核原因',lidx.review_reasons]]:[]),
   ['最长中脉缺口占比',percent(selected.midrib_gap_fraction)],
   ...(lidx?[
@@ -340,22 +329,17 @@ function renderSidebar(visible){
   ['归一化远端高差 D',fmt(r.far_dz_norm??lidx?.far_dz_norm,3)],['远端高差 Δz',fmt(r.far_end_height_diff,3)],
   ['水平投影面积',fmt(r.projected_area_element,4)],['观测面积占比',fmt(r.coverage_observed == null ? null : 100*r.coverage_observed,1)+'%'],
   ['外推面积占比',fmt(r.coverage_extrapolated == null ? null : 100*r.coverage_extrapolated,1)+'%'],['原始簇距离比 r',fmt(r.distance_ratio_r,3)],
-  ['角度、投影与熵三因素聚类',ci(r.cluster_without_height).zh],
-  ...(r.changed_by_height_weight!=null?[['高度距离权重置零',r.changed_by_height_weight?'换类':'不换类']]:[]),
   ['远离点云面积占比',percent(selected.support_far_area_fraction)]
  ]:null;
  el('selectionInfo').innerHTML=selRows?'<div class="kv">'+selRows.map(([k,v])=>'<span>'+k+'</span><b>'+esc(v)+'</b>').join('')+'</div>':'点击曲面或卡片选叶。勾选“仅看选中叶”可单独检查。';
- el('listHeading').textContent=!meta.has_classification?'叶片 · 按叶号':el('reviewFilter').value==='all'
-  ?'叶片 · 按着生高度从上到下':'叶片 · 按换类频率从高到低';
- const sorted=[...leaves].filter(passes).sort((a,b)=>el('reviewFilter').value==='all'
-  ?(record(b).relative_height??-1)-(record(a).relative_height??-1)
-  :(b.ideotype?.class_switch_rate??0)-(a.ideotype?.class_switch_rate??0));
+ el('listHeading').textContent=meta.has_classification?'叶片 · 按着生高度从上到下':'叶片 · 按叶号';
+ const sorted=[...leaves].filter(passes).sort((a,b)=>
+  (record(b).relative_height??-1)-(record(a).relative_height??-1)||a.leaf_id-b.leaf_id);
  el('leafList').innerHTML=sorted.length?sorted.map(l=>{
   const r=record(l), c=ci(pose(l)), selected=l.leaf_id===state.leaf, li=l.ideotype;
-  const tags=[r.ambiguous_r080&&'边界',r.endpoint_sensitive&&'阈值敏感',
+  const tags=[r.ambiguous_r080&&'边界',
     (r.lopo_switched||r.lda_lopo_switched)&&'留株换类',r.classifier_disagreement&&'两法分歧',
     l.support_review_required&&'叶面待查',l.midrib_review_required&&'中脉缺口',
-    li?.class_switch_rate>0&&('换类 '+percent(li.class_switch_rate)),
     r.semantic_reassigned&&'语义调整'].filter(Boolean).map(v=>'<span class="tag">'+v+'</span>').join('');
   if(!l.classification)return '<button class="leaf-btn'+(selected?' selected':'')+'" data-leaf="'+l.leaf_id+'">'
    +'<span class="leaf-head">L'+l.leaf_id+' '+tags+'</span>中脉最长缺口 '+percent(l.midrib_gap_fraction)+'</button>';

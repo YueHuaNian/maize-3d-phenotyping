@@ -36,14 +36,6 @@ DEFAULT_HEIGHT_WEIGHT = 1.0
 DEFAULT_FAR_HEIGHT_DIFF_WEIGHT = 1.0
 DEFAULT_POSE_POLICY = {"compact_max_relative_area": 0.5, "apical_height_span": 0.15,
                        "endpoint_distance_ratio": 2 / 3}
-ABLATION_MODELS = {
-    "M1_angle": ["stem_leaf_angle_deg"],
-    "M2_angle_proj": ["stem_leaf_angle_deg", "rel_projected_area"],
-    "M3_morphology": PRIMARY_FEATURES[:3],
-    "M4_no_entropy": ["stem_leaf_angle_deg", "rel_projected_area", "relative_height", "far_dz_norm"],
-    "M5_no_far_diff": PRIMARY_FEATURES[:4],
-    "M6_primary": PRIMARY_FEATURES,
-}
 
 
 class RobustScaler:
@@ -353,29 +345,26 @@ def feature_matrix(rows, features=PRIMARY_FEATURES):
     return np.asarray([[float(row[f]) for f in features] for row in rows], dtype=float)
 
 
-def predict_prototypes(x, plants, spec, *, refit_seed=None):
-    """复用报告中的缩放参数和原型，或在同一组扰动观测上重拟合。"""
+def predict_prototypes(x, plants, spec):
+    """复用报告中的缩放参数和原型。"""
     if spec.get("features") != PRIMARY_FEATURES or not np.isfinite(x).all():
         raise ValueError("Expected the five finite features in the recorded order")
     weights = spec["feature_distance_weights"]
-    if refit_seed is None:
-        scaler = RobustScaler.from_parameters(spec["scaler_median"], spec["scaler_iqr"], weights)
-        model = KMeansModel()
-        model.centers_ = np.asarray(spec["centers_weighted_scaled"], dtype=float)
-        if (model.centers_.shape != (3, len(PRIMARY_FEATURES)) or not np.isfinite(model.centers_).all()
-                or len(weights) != len(PRIMARY_FEATURES)):
-            raise ValueError("Invalid saved K-means prototypes or scaler")
-        z = scaler.transform(x)
-    else:
-        _, model, z, _ = fit_and_anchor(x, PRIMARY_FEATURES, refit_seed, weights)
+    scaler = RobustScaler.from_parameters(spec["scaler_median"], spec["scaler_iqr"], weights)
+    model = KMeansModel()
+    model.centers_ = np.asarray(spec["centers_weighted_scaled"], dtype=float)
+    if (model.centers_.shape != (3, len(PRIMARY_FEATURES)) or not np.isfinite(model.centers_).all()
+            or len(weights) != len(PRIMARY_FEATURES)):
+        raise ValueError("Invalid saved K-means prototypes or scaler")
+    z = scaler.transform(x)
     return contextual_predict(model, z, x, plants, PRIMARY_FEATURES, spec["decision_policy"])
 
 
-def lopo_validate(X_raw, plant_ids, feature_names, seed=42, n_perm=200, feature_weights=None,
+def lopo_validate(X_raw, plant_ids, feature_names, seed=42, feature_weights=None,
                   decision_policy=None):
     """逐株留出并仅用训练株拟合缩放器和聚类，评估标签稳定性。
 
-    Strict Leave-One-Plant-Out validation + permutation baseline for K-means++ (k=3)."""
+    Strict Leave-One-Plant-Out validation for K-means++ (k=3)."""
     X_raw = np.asarray(X_raw, dtype=float)
     plants = np.asarray(plant_ids)
     uniq_plants = sorted(set(plants))
@@ -411,10 +400,6 @@ def lopo_validate(X_raw, plant_ids, feature_names, seed=42, n_perm=200, feature_
     oof_nmi = normalized_mutual_info(full_labels, oof_labels)
     oof_switch = float(np.mean(oof_labels != full_labels))
 
-    rng = np.random.default_rng(seed)
-    perm_aris = [adjusted_rand_index(full_labels, rng.permutation(full_labels)) for _ in range(n_perm)]
-    perm_p = float((1 + np.sum(np.asarray(perm_aris) >= oof_ari)) / (n_perm + 1))
-
     return {
         "method": "kmeans",
         "features": list(feature_names),
@@ -441,12 +426,7 @@ def lopo_validate(X_raw, plant_ids, feature_names, seed=42, n_perm=200, feature_
             "lopo_fold_switch_rate_mean_pct": 100.0 * float(np.mean(fold_switch_rates)),
             "centroid_drift_mean": float(np.mean(fold_drifts)),
             "centroid_drift_max": float(np.max(fold_drifts)),
-            "random_perm_ari_mean": float(np.mean(perm_aris)),
-            "random_perm_ari_p95": float(np.quantile(perm_aris, 0.95)),
-            "h2_permutation_p_value": perm_p,
-            "ambiguous_rate_r075_pct": 100.0 * float(np.mean(r_ratio > 0.75)),
             "ambiguous_rate_r080_pct": 100.0 * float(np.mean(r_ratio > 0.80)),
-            "ambiguous_rate_r085_pct": 100.0 * float(np.mean(r_ratio > 0.85)),
             "class_counts": {CLASS_NAMES[c]: int(np.sum(full_labels == c)) for c in range(3)},
         },
     }

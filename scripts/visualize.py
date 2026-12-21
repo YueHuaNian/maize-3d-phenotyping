@@ -97,8 +97,6 @@ def load_classifications(csv_path):
                 "stem_rel_height", "far_end_height_diff", "far_dz_norm", "far_end_stem_dist",
                 "projected_area_element", "coverage_observed", "coverage_extrapolated",
             ),
-            cluster_without_height=row.get("cluster_without_height", "").strip(),
-            changed_by_height=_parse_bool(row.get("changed_by_height")),
             semantic_reassigned=_parse_bool(row.get("semantic_reassigned")),
             **_float_fields(
                 row,
@@ -113,8 +111,7 @@ def load_classifications(csv_path):
             lda_prediction=row.get("lda_prediction") or None,
             lda_max_probability=_parse_float(row.get("lda_max_probability")),
             **{k: _parse_bool(row.get(k)) if row.get(k) else None for k in (
-                "lda_lopo_switched", "classifier_disagreement", "classification_review_required",
-                "changed_by_height_weight", "endpoint_sensitive")},
+                "lda_lopo_switched", "classifier_disagreement", "classification_review_required")},
             cluster_kmeans_lopo_oof=row.get("cluster_kmeans_lopo_oof", "").strip(),
             lopo_switched=_parse_bool(row.get("lopo_switched")),
             distance_ratio_r=_parse_float(row.get("distance_ratio_r")),
@@ -139,15 +136,12 @@ def load_ideotype_indices(index_dir):
             plant_out[pid] = dict(
                 plant_id=pid,
                 rank=int(_parse_float(row.get("rank")) or 0),
-                rank_scenario=row.get("rank_scenario"),
                 **_float_fields(
                     row,
                     "composite_index_i", "arch_index_ia", "leaf_index_il",
                     "s_envelope", "s_light", "s_composition",
                     "mean_s_angle", "mean_s_proj",
                     "mean_s_entropy", "mean_s_far_dz",
-                    "rank_p025", "rank_p975", "top1_frequency", "top3_frequency",
-                    "most_influential_leaf", "score_delta_without_leaf", "rank_without_leaf",
                 ),
             )
     if leaf_csv.is_file():
@@ -166,7 +160,6 @@ def load_ideotype_indices(index_dir):
                     row,
                     "leaf_index_il", "theta_target_deg", "stem_leaf_angle_deg", "s_angle", "s_proj",
                     "s_entropy", "s_far_dz", "far_dz_norm",
-                    "class_switch_rate", "refit_switch_rate",
                 ),
             )
     return plant_out, leaf_out
@@ -190,8 +183,6 @@ def _leaf_hover_text(leaf_id, cls_rec, leaf_index=None):
     if cls_rec.get("cluster_lda"):
         flags.append("K-means " + _class_info(cls_rec["cluster_kmeans"])["zh"]
                      + " / LDA " + _class_info(cls_rec["cluster_lda"])["zh"])
-    if leaf_index and leaf_index.get("class_switch_rate") is not None:
-        flags.append(f"扰动换类 {leaf_index['class_switch_rate']:.1%}")
     flag_line = f"<br><b>标记:</b> {' · '.join(flags)}" if flags else ""
     def fmt(name, digits=3):
         """将可选表型值格式化为悬浮提示文本。"""
@@ -527,8 +518,7 @@ def load_classification_metadata(csv_path, records=None):
                else bool(report.get("lda")))
     if method == "lda" and not has_lda:
         raise ValueError("Missing LDA predictions for this batch")
-    return {"primary_model": report.get("primary_model", {}), "pose_method": method, "has_lda": has_lda,
-            "unmatched_leaves": report.get("paired_holdout", {}).get("unmatched_leaves", [])}
+    return {"primary_model": report.get("primary_model", {}), "pose_method": method, "has_lda": has_lda}
 
 
 def viewer_page(bootstrap=None, offline=False):
@@ -634,12 +624,12 @@ def _export_report_links(classification_csv, index_dir, out_dir):
     """把可用的报告连同查看器导出，移动目录后链接仍然有效。"""
     table = Path(classification_csv)
     reports = [
-        (table.with_name("classification_analysis.html"), "分类与权重对照"),
+        (table.with_name("classification_analysis.html"), "分类结果"),
         (table, "逐叶分类表"),
-        (table.with_name("classification_report.json"), "分类参数与验证记录"),
+        (table.with_name("classification_report.json"), "分类参数与质量记录"),
     ]
     if index_dir is not None:
-        reports.append((Path(index_dir) / "index_analysis.html", "株型指数与验证报告"))
+        reports.append((Path(index_dir) / "index_analysis.html", "株型指数与排名"))
         reports.append((Path(index_dir) / "leaf_review.csv", "逐叶复核清单"))
     links = []
     for source, label in reports:
@@ -649,21 +639,6 @@ def _export_report_links(classification_csv, index_dir, out_dir):
                 copyfile(source, target)
             links.append(f'<a href="{quote(source.name)}">{label}</a>')
     return " · ".join(links)
-
-
-def _manual_review_card(unmatched, catalog):
-    """仅为当前导出的植株生成链接，和几何、稳定性复核分开列出。"""
-    from html import escape
-    links = []
-    for row in unmatched:
-        plant, lid = row["plant_id"], int(row["leaf_id"])
-        if lid in catalog.get(plant, ()):
-            links.append(f'<a href="plant_{quote(plant)}.html?leaf={lid}">{escape(plant)} · 叶 {lid}</a>')
-    if not links:
-        return ""
-    return (f'<div class="card" id="manual-review"><b>人工标注对照 · {len(links)} 片</b>'
-            '<p>整株留出时，K-means 和 LDA 对以下叶片的预测均与人工标注不同。</p>'
-            '<div class="chips">' + ''.join(links) + '</div></div>')
 
 
 def export_classification_viewer(root, classification_csv, out_dir, default_color_by=None, index_dir=None):
@@ -715,11 +690,9 @@ def export_classification_viewer(root, classification_csv, out_dir, default_colo
             if not idx.get("review_required"):
                 continue
             lid = item["leaf_id"]
-            rate = idx.get("class_switch_rate")
-            rate_text = f"{rate:.1%}" if rate is not None else "未测"
-            review_rows.append((-(rate or 0), plant, lid,
+            review_rows.append((plant, lid,
                 f'<tr><td><a href="plant_{quote(plant)}.html?leaf={lid}">{escape(plant)} · 叶 {lid}</a></td>'
-                f'<td>{rate_text}</td><td>{escape(idx.get("review_reasons") or "")}</td></tr>'))
+                f'<td>{escape(idx.get("review_reasons") or "")}</td></tr>'))
         cells = "".join(f'<td style="color:{CLASS_META[c]["color"]}">{cc[c]}</td>' for c in counts)
         pidx = plant_indices.get(plant)
         idx_cells = ""
@@ -729,8 +702,6 @@ def export_classification_viewer(root, classification_csv, out_dir, default_colo
                              f'<td>{pidx["arch_index_ia"]:.1f}</td><td>{pidx["leaf_index_il"]:.1f}</td>')
             else:
                 idx_cells = '<td>—</td><td>—</td><td>—</td><td>—</td>'
-            rate = pidx.get("top3_frequency") if pidx else None
-            idx_cells += f'<td>{rate:.1%}</td>' if rate is not None else '<td>—</td>'
         gaps = [l["midrib_review_required"] for l in info["leaves"]]
         gap_text = sum(gaps) if None not in gaps else "未测"
         index_rows.append(f'<tr><td><a href="plant_{quote(plant)}.html">{escape(plant)}</a></td>'
@@ -744,13 +715,13 @@ def export_classification_viewer(root, classification_csv, out_dir, default_colo
         return index
     weight = metadata.get("primary_model", {}).get("height_weight", "未记录")
     far_weight = metadata.get("primary_model", {}).get("far_height_diff_weight", "未记录")
-    idx_headers = '<th>排名</th><th>综合 I</th><th>构型 I_A</th><th>叶形 I_L</th><th>进入前三</th>' if has_idx else ''
+    idx_headers = '<th>排名</th><th>综合 I</th><th>构型 I_A</th><th>叶形 I_L</th>' if has_idx else ''
     method_name = "四因素收缩 LDA" if method == "lda" else "五因素 K-means"
     review_table = ""
     if review_rows:
         review_table = (f'<div class="card"><b>逐叶复核 · {len(review_rows)} 片</b>'
-                        '<p>按固定模型重新判类时的换类频率排序，点击叶号可直接定位。</p>'
-                        '<div class="table-scroll"><table><tr><th>植株与叶号</th><th>换类频率</th><th>复核原因</th></tr>'
+                        '<p>按植株和叶号排列，点击叶号可直接定位。</p>'
+                        '<div class="table-scroll"><table><tr><th>植株与叶号</th><th>复核原因</th></tr>'
                         + ''.join(r[-1] for r in sorted(review_rows)) + '</table></div></div>')
     report_links = _export_report_links(classification_csv, index_dir if has_idx else None, out_dir)
     html = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -771,7 +742,7 @@ a{{color:#197452}}.chips{{display:flex;gap:20px;flex-wrap:wrap}}.table-scroll{{o
 {''.join(index_rows)}</table></div></div>
 <div class="card">K-means 标准化后，着生高度权重为 {escape(str(weight))}，归一化远端高差权重为 {escape(str(far_weight))}。<br>
 {report_links}
-</div>{_manual_review_card(metadata["unmatched_leaves"], catalog)}{review_table}</main></html>"""
+</div>{review_table}</main></html>"""
     index.write_text(html, encoding="utf-8")
     print(f"Exported {len(catalog)} plants / {total} leaves -> {index}", flush=True)
     return index

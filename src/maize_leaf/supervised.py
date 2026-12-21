@@ -1,4 +1,4 @@
-"""按植株分组选择监督分类参数，四因素收缩 LDA 与研究基准共用计算。"""
+"""按植株分组选择收缩系数，训练并复用四因素 LDA。"""
 from collections import Counter
 import json
 
@@ -53,24 +53,6 @@ def metrics(y, p):
 
 def objective(m):
     return m["macro_f1"], m["balanced_accuracy"], m["cohen_kappa"], -m["multiclass_log_loss"]
-
-
-def paired_holdout(records, labels):
-    """逐叶对照两套整株留出预测，单列两法均与人工标注不符的叶号。"""
-    counts = {"both_match": 0, "kmeans_only": 0, "lda_only": 0}
-    unmatched = []
-    for row, label in zip(records, labels, strict=True):
-        kmeans, lda = row["cluster_kmeans_lopo_oof"], row["cluster_lda"]
-        if row["lda_prediction"] != "held_out" or kmeans not in CLASS_NAMES or lda not in CLASS_NAMES:
-            raise ValueError("Paired comparison requires held-out predictions from both classifiers")
-        target = CLASS_NAMES[label]
-        if kmeans == target:
-            counts["both_match" if lda == target else "kmeans_only"] += 1
-        elif lda == target:
-            counts["lda_only"] += 1
-        else:
-            unmatched.append({"plant_id": row["plant_id"], "leaf_id": int(row["leaf_id"])})
-    return {**counts, "neither_match": len(unmatched), "unmatched_leaves": unmatched}
 
 
 def fit_lda(z, y, spec, diagnostics):

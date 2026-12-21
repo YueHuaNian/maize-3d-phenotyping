@@ -1,6 +1,5 @@
-"""阶段 F 五因素联动理想株型符合度指数（I_A / I_L / I）与四项验证回归测试。"""
+"""株型、叶形和综合指数回归测试。"""
 import json
-import math
 from pathlib import Path
 import subprocess
 import sys
@@ -8,20 +7,15 @@ import tempfile
 import unittest
 
 import numpy as np
+from scipy.stats import spearmanr
 
 from maize_leaf.io import write_csv
 from maize_leaf.ideotype import (
-    DEFAULT_ALPHA,
-    DEFAULT_PERTURBATION_SCALES,
     compute_leaf_ideotype_scores,
     compute_plant_ideotype_scores,
     ideal_envelope_radius,
     ideal_leaf_targets_at_height,
     normalize_far_height_diff,
-    run_bootstrap_validation,
-    run_monotonicity_validation,
-    run_perturbation_validation,
-    run_sensitivity_validation,
     score_plant_composition,
     score_plant_envelope,
     score_plant_light,
@@ -30,7 +24,7 @@ from maize_leaf.ideotype import (
 
 
 def _synthetic_dataset(n_plants=6):
-    """构造可复现的合成多株数据集，用于验证四项方法学检验。"""
+    """构造可复现的合成多株数据集。"""
     plant_rows, env_rows, leaf_rows = [], [], []
     h_bins = np.linspace(0.02, 0.98, 25)
     r_ideal = ideal_envelope_radius(h_bins)
@@ -82,7 +76,7 @@ def _synthetic_dataset(n_plants=6):
 
 
 class StageFIdeotypeIndexTests(unittest.TestCase):
-    """覆盖尺度不变性、精确峰值、单调性及四项方法学检验的单元测试。"""
+    """覆盖尺度不变性、精确峰值和报告输出。"""
 
     def test_report_uses_actual_sample_sizes_and_cli_parameters(self):
         plants, envelopes, leaves = _synthetic_dataset(n_plants=4)
@@ -96,55 +90,99 @@ class StageFIdeotypeIndexTests(unittest.TestCase):
                       extrasaction="ignore")
             subprocess.run([
                 sys.executable, "-B", script, "--phenotypes-dir", root, "--classification-csv", root / "classes.csv",
-                "--output", root / "index", "--alpha", "0.65", "--n-trials", "7", "--n-boot", "13", "--n-dirichlet", "11",
+                "--output", root / "index", "--alpha", "0.65",
             ], check=True, stdout=subprocess.DEVNULL)
             html = (root / "index/index_analysis.html").read_text(encoding="utf-8")
-            for token in ("4 株 / 20 片叶", "4 株排名", "0.65 I_A + 0.35 I_L", "7 次", "13 次"):
+            for token in ("4 株 / 20 片叶", "4 株排名", "0.65 I_A + 0.35 I_L"):
                 self.assertIn(token, html)
             report = json.loads((root / "index/index_report.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["rank_scenario"], "fixed")
-            self.assertEqual(list(report["validations"]["perturbation"]["rank_scenarios"]), ["fixed"])
+            self.assertEqual(report["parameters"]["alpha"], .65)
+            self.assertEqual(report["n_review"], 2)
+            self.assertEqual(len(report["plant_rankings"]), 4)
+            self.assertNotIn("validations", report)
+            self.assertIn("叶面支撑", (root / "index/leaf_review.csv").read_text(encoding="utf-8"))
 
-    def test_same_draws_reclassify_and_count_switched_leaves(self):
-        plants, env, leaves = _synthetic_dataset(5)
-        for r in leaves:
-            r["pose_class"] = "expanded"
-            r["midrib_review_required"] = False
-        leaves[0]["midrib_review_required"] = True
-        options = dict(n_trials=4, seed=77, perturbation_scales={k: 0 for k in DEFAULT_PERTURBATION_SCALES})
-        fixed = run_perturbation_validation(plants, env, leaves, **options)
-        labels = np.ones(len(leaves), dtype=int)
-        labels[-5:] = 2
-        trials = run_perturbation_validation(plants, env, leaves, **options,
-                                              reclassifiers={"reclassify": lambda rows: labels})
-        self.assertEqual(fixed["monte_carlo"], trials["monte_carlo"])
-        self.assertEqual(trials["structural_comparisons"]["exclude_geometry_review_leaves"]["excluded_leaves"], 4)
-        result = trials["rank_scenarios"]["reclassify"]
-        self.assertEqual(result["switched_leaves_median"], 5)
-        self.assertEqual([r["rate"] for r in result["leaf_switch_rates"]], [0.] * 20 + [1.] * 5)
-        for r in leaves[-5:]:
-            r["pose_class"] = "drooping"
-        expected = compute_plant_ideotype_scores(plants, env, compute_leaf_ideotype_scores(leaves))
-        for plant in expected:
-            ranks = result["plants"][plant["plant_id"]]
-            self.assertEqual((ranks["rank_p025"], ranks["rank_p975"]), (plant["rank"], plant["rank"]))
-            self.assertEqual(ranks["top3_frequency"], float(plant["rank"] <= 3))
+    def test_scores_increase_toward_targets(self):
+        lambdas = np.linspace(0.0, 1.0, 15)
+        h_bins = np.linspace(0.02, 0.98, 25)
+        r_ideal = ideal_envelope_radius(h_bins)
+        # 极端非理想包络：倒置塔型（顶部极宽 1.0，中下部极窄 0.15）
+        r_bad = np.clip(0.15 + 0.85 * h_bins, 0.05, 1.0)
+        r_bad = r_bad / np.max(r_bad)
 
-    def test_influential_leaf_is_largest_absolute_change_in_own_plant(self):
-        plants, env, leaves = _synthetic_dataset(3)
-        results = run_bootstrap_validation(plants, env, leaves, n_boot=4)
-        influence = results["leave_one_leaf_out"]["most_influential_leaf"]
-        scored = compute_leaf_ideotype_scores(leaves)
-        baseline = compute_plant_ideotype_scores(plants, env, scored)
-        p = baseline[0]
-        shifts = {}
-        for leaf in scored:
-            if leaf["plant_id"] == p["plant_id"]:
-                reduced = compute_plant_ideotype_scores(plants, env, [l for l in scored if l is not leaf])
-                shifts[leaf["leaf_id"]] = reduced[0]["composite_index_i"] - p["composite_index_i"]
-        record = influence[p["plant_id"]]
-        self.assertEqual(record["leaf_id"], max(shifts, key=lambda k: abs(shifts[k])))
-        self.assertAlmostEqual(record["score_delta"], shifts[record["leaf_id"]])
+        # 10 片代表不同高度的合成叶（2 紧缩 + 6 舒展 + 2 下垂 = 精确目标比例 0.2/0.6/0.2）
+        leaf_hs = np.linspace(0.95, 0.05, 10)
+        ideal_classes = ["convergent"] * 2 + ["expanded"] * 6 + ["drooping"] * 2
+        bad_classes = ["drooping"] * 10
+        # 按 lambda 逐步将非理想类别替换为理想类别（确保 TV 距离单调下降）
+        # bad 0/0/10 vs ideal 2/6/2 -> TV=0.8，每步切换 1 片可形成 8 次递增
+        replace_order = [0, 1, 2, 3, 4, 5, 6, 7]
+
+        series = []
+        for lam in lambdas:
+            lam = float(lam)
+            r_cur = (1.0 - lam) * r_bad + lam * r_ideal
+            env_rows = [{"plant_id": "syn", "h_mid": float(hb), "radius_q95": float(rv)} for hb, rv in zip(h_bins, r_cur)]
+
+            # 受光：非互遮率 0.45 -> 1.0，斜射保持率 0.40 -> 1.0
+            non_ov = 0.45 + 0.55 * lam
+            slant_ret = 0.40 + 0.60 * lam
+            nadir = 1.0
+            plant_row = {
+                "plant_id": "syn",
+                "sum_projected_area_element": nadir / non_ov,
+                "canopy_union_area": nadir,
+                "visible_area_nadir": nadir,
+                "visible_area_zen30_az0": nadir * slant_ret,
+                "visible_area_zen30_az90": nadir * slant_ret,
+                "visible_area_zen60_az0": nadir * slant_ret,
+                "visible_area_zen60_az90": nadir * slant_ret,
+            }
+
+            n_swapped = int(round(lam * len(replace_order)))
+            cur_classes = list(bad_classes)
+            for idx in replace_order[:n_swapped]:
+                cur_classes[idx] = ideal_classes[idx]
+
+            leaf_rows = []
+            for idx, (lh, cls_name) in enumerate(zip(leaf_hs, cur_classes), start=1):
+                t = ideal_leaf_targets_at_height(lh)
+                # 非理想端点在每个特征上偏离理想值固定方向
+                theta = (1.0 - lam) * (t["theta_target_deg"] + 40.0) + lam * t["theta_target_deg"]
+                proj = float(np.clip((1.0 - lam) * (t["proj_target"] - 0.45 if t["proj_target"] > 0.5 else t["proj_target"] + 0.45) + lam * t["proj_target"], 0.0, 1.0))
+                ent = float(np.clip((1.0 - lam) * min(0.98, t["entropy_target"] + 0.35) + lam * t["entropy_target"], 0.0, 1.0))
+                far_dz_norm = float(np.clip((1.0 - lam) * max(-0.95, t["far_dz_norm_target"] - 0.70) + lam * t["far_dz_norm_target"], -1.0, 1.0))
+                leaf_rows.append({
+                    "plant_id": "syn",
+                    "leaf_id": idx,
+                    "cluster_kmeans": cls_name,
+                    "relative_height": float(lh),
+                    "stem_leaf_angle_deg": float(theta),
+                    "rel_projected_area": proj,
+                    "pitch_entropy_b12": ent,
+                    "far_end_height_diff": far_dz_norm,
+                    "observed_length": 1.0,
+                    "far_dz_norm": far_dz_norm,
+                    "surface_area": 1.0,
+                    "quality_weight": 1.0,
+                    "support_review_required": False,
+                })
+
+            scored_l = compute_leaf_ideotype_scores(leaf_rows)
+            scored_p = compute_plant_ideotype_scores(
+                [plant_row], env_rows, scored_l
+            )[0]
+            series.append(scored_p)
+
+        for key in ("composite_index_i", "arch_index_ia", "leaf_index_il",
+                    "s_envelope", "s_light", "s_composition", "mean_s_angle",
+                    "mean_s_proj", "mean_s_entropy", "mean_s_far_dz"):
+            values = [row[key] for row in series]
+            with self.subTest(metric=key):
+                self.assertGreater(values[-1], values[0])
+                self.assertGreaterEqual(min(np.diff(values)), -1e-12)
+                self.assertGreater(spearmanr(lambdas, values).statistic, .99)
+        self.assertAlmostEqual(series[-1]["composite_index_i"], 100., delta=.1)
 
     def test_ideal_leaf_and_plant_achieve_exact_100(self):
         """检查严格匹配目标的合成单叶与整株得分均为 100。"""
@@ -215,34 +253,6 @@ class StageFIdeotypeIndexTests(unittest.TestCase):
         self.assertEqual(normalize_far_height_diff(5.0, 1.0), 1.0)
         self.assertEqual(normalize_far_height_diff(-5.0, 1.0), -1.0)
         self.assertEqual(normalize_far_height_diff(0.0, 0.0), 0.0)
-
-    def test_monotonicity_validation_passes_all_subindices(self):
-        """检查单调性检验在 I、I_A、I_L 及全部 7 个分项上严格通过。"""
-        mono = run_monotonicity_validation(n_steps=15)
-        self.assertTrue(mono["passed"])
-        self.assertAlmostEqual(mono["endpoint_ideal_i"], 100.0, delta=0.1)
-        for name, item in mono["checks"].items():
-            self.assertTrue(item["passed"], f"Monotonicity failed for {name}")
-            self.assertGreaterEqual(item["min_step_delta"], -1e-12)
-
-    def test_perturbation_bootstrap_and_sensitivity_are_reproducible(self):
-        """检查扰动、Bootstrap/LOLO 与敏感性检验可复现且输出有限有效指标。"""
-        plant_rows, env_rows, leaf_rows = _synthetic_dataset(n_plants=6)
-        p1 = run_perturbation_validation(plant_rows, env_rows, leaf_rows, n_trials=20, seed=123)
-        p2 = run_perturbation_validation(plant_rows, env_rows, leaf_rows, n_trials=20, seed=123)
-        self.assertEqual(p1["monte_carlo"]["spearman_i_median"], p2["monte_carlo"]["spearman_i_median"])
-        self.assertGreater(p1["monte_carlo"]["spearman_i_median"], 0.8)
-        self.assertIn("exclude_support_review_leaves", p1["structural_comparisons"])
-
-        boot = run_bootstrap_validation(plant_rows, env_rows, leaf_rows, n_boot=40, seed=123)
-        lo, hi = boot["plant_level_bootstrap"]["mean_i_ci95"]
-        self.assertLessEqual(lo, hi)
-        self.assertGreater(boot["leave_one_leaf_out"]["spearman_i_median"], 0.8)
-
-        sens = run_sensitivity_validation(plant_rows, env_rows, leaf_rows, n_dirichlet=20, seed=123)
-        primary_alpha = next(x for x in sens["alpha_sweep"] if math.isclose(x["alpha"], DEFAULT_ALPHA))
-        self.assertAlmostEqual(primary_alpha["spearman_vs_primary"], 1.0, places=9)
-        self.assertGreater(sens["dirichlet_random_weights"]["spearman_i_median"], 0.8)
 
     def test_score_plant_light_prefers_turtle_sky_46_when_available(self):
         """检查存在 46 向 Turtle Sky 列时优先采用旋转不变受光代理，缺省回退 5 方向。"""

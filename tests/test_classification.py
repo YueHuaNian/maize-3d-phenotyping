@@ -6,7 +6,6 @@ from unittest.mock import patch
 import numpy as np
 
 from maize_leaf.classification import (
-    ABLATION_MODELS,
     PRIMARY_FEATURES,
     KMeansModel,
     RobustScaler,
@@ -56,12 +55,11 @@ class StageEClassificationTests(unittest.TestCase):
     def test_kmeans_recovers_semantic_order_and_lopo_stability(self):
         """检查可分离合成样本的语义顺序和留一株稳定性。"""
         X, y_true, plants = self._make_well_separated_plants()
-        feats = ABLATION_MODELS["M3_morphology"]
-        out = lopo_validate(X, plants, feats, seed=42, n_perm=50)
+        feats = PRIMARY_FEATURES[:3]
+        out = lopo_validate(X, plants, feats, seed=42)
         self.assertGreater(adjusted_rand_index(y_true, out["full_labels"]), 0.95)
         self.assertEqual(int(np.sum(out["full_labels"] != y_true)), 0)
         self.assertGreater(out["metrics"]["lopo_oof_ari"], 0.95)
-        self.assertLess(out["metrics"]["h2_permutation_p_value"], 0.05)
 
     def test_robust_scaler_is_resistant_to_extreme_outlier(self):
         """检查极端离群值对中位数与四分位距缩放的影响受限。"""
@@ -77,9 +75,9 @@ class StageEClassificationTests(unittest.TestCase):
         X, _, plants = self._make_well_separated_plants()
         h = np.linspace(0, 1, len(X))
         far_dz = np.linspace(0.5, -0.3, len(X))
-        baseline = lopo_validate(X, plants, PRIMARY_FEATURES[:3], n_perm=10)
+        baseline = lopo_validate(X, plants, PRIMARY_FEATURES[:3])
         augmented = lopo_validate(np.column_stack([X, h, far_dz]), plants, PRIMARY_FEATURES,
-                                  feature_weights=[1, 1, 1, 0, 0], n_perm=10)
+                                  feature_weights=[1, 1, 1, 0, 0])
         np.testing.assert_array_equal(baseline["full_labels"], augmented["full_labels"])
         np.testing.assert_array_equal(baseline["oof_labels"], augmented["oof_labels"])
 
@@ -110,7 +108,7 @@ class StageEClassificationTests(unittest.TestCase):
             return original(scaler, data)
 
         with patch.object(RobustScaler, "fit", record_fit):
-            lopo_validate(X, plants, PRIMARY_FEATURES, feature_weights=[1, 1, 1, 1, 1], n_perm=5)
+            lopo_validate(X, plants, PRIMARY_FEATURES, feature_weights=[1, 1, 1, 1, 1])
         self.assertEqual(len(fitted), 11)
         for i, plant in enumerate(sorted(set(plants))):
             np.testing.assert_array_equal(fitted[i + 1], X[plants != plant])

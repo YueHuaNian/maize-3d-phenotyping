@@ -82,22 +82,6 @@ def classification_metadata(csv_path):
     return report
 
 
-def experiment_paths(root, run_dir, manual_labels, *, baseline):
-    """两项人工标注实验使用同一批表型和标签，按需核验 K-means 基线。"""
-    legacy = Path(root) / "outputs"
-    labels = Path(manual_labels) if manual_labels else legacy / "manual_labels/leaf_pose_manual_labels_template.csv"
-    traits = stage_path(run_dir, None, "traits/leaf_traits.csv", legacy / "phenotypes_v2/leaf_traits.csv")
-    traits_metadata(traits)
-    paths = [labels, traits]
-    if baseline:
-        cls = stage_path(run_dir, None, "classes/leaf_classifications.csv",
-                         legacy / "classification_v2/leaf_classifications.csv")
-        check_digest(classification_metadata(cls).get("traits_sha256"), sha256_file(traits), "experiment baseline")
-        paths.append(cls)
-    folder = stage_path(run_dir, None, "manual_calibration", legacy / "manual_calibration_2026-11-27")
-    return paths, folder if baseline else folder / "supervised_benchmark"
-
-
 def viewer_paths(root, run_dir=None, classification_csv=None, index_dir=None, *, default_root):
     """自定义模型目录只自动关联同批相邻的 classes 和 index。"""
     folder = stage_path(run_dir, root, "models", default_root)

@@ -10,18 +10,17 @@ const script = html.split('<script>')[1].split('</script>')[0];
 const leaves = ['convergent', 'expanded', 'drooping'].map((key, i) => ({
   leaf_id: i + 1, support_review_required:i===2, midrib_review_required:i===1, midrib_gap_fraction:i===1?.12:0,
   ideotype: {leaf_index_il: 85 - 10 * i, s_angle: .9 - .1 * i, s_proj: .8, s_entropy: .75, s_far_dz: .85,
-    class_switch_rate:i===1?.46:0,refit_switch_rate:i===1?.315:0,review_required:i===1,
+    review_required:i===1,
     ...(i===2?{}:{stem_leaf_angle_deg:20+25*i,theta_target_deg:24+12*i,theta_delta_deg:-4+13*i})},
   classification: {cluster_kmeans: key, cluster_kmeans_lopo_oof: key,
     cluster_lda:i===0?'expanded':key, classifier_disagreement:i===0, lda_prediction:'held_out',
     relative_height: .9 - .3 * i, far_end_height_diff: .4 - .3 * i, stem_leaf_angle_deg: 20 + 25 * i,
     projection_ratio: .5, rel_projected_area: .3 + .3*i, pitch_entropy_b12: .7, coverage_observed: .8,
     coverage_extrapolated: .1, ambiguous_r080: i === 1, lopo_switched: i === 2,
-    changed_by_height: i === 2, cluster_without_height: 'expanded', distance_ratio_r: .7},
+    distance_ratio_r: .7},
 }));
 const payload = {plant: 'p1', info: {
   plant_index: {rank: 2, composite_index_i: 77.4, arch_index_ia: 72.1, leaf_index_il: 82.7,
-    rank_p025:1,rank_p975:4,top1_frequency:.535,top3_frequency:.93,most_influential_leaf:2,score_delta_without_leaf:-1.2,
     s_envelope: .55, s_light: .84, s_composition: .80,
     mean_s_angle: .88, mean_s_proj: .80, mean_s_entropy: .75, mean_s_far_dz: .85},
   leaves}, traces: [
@@ -51,7 +50,7 @@ async function check(offline) {
   const catalog = {p1: [1, 2, 3], p2: [1, 2, 3]};
   const bootstrap = {offline, catalog, initial_plant: 'p1', initial_leaf: null,
     initial_color_by: 'kmeans', has_classification: true,
-    classification_metadata: {pose_method:'kmeans',has_lda:true, unmatched_leaves:[{plant_id:'p1',leaf_id:2}],
+    classification_metadata: {pose_method:'kmeans',has_lda:true,
       primary_model: {height_weight: 1.0, far_height_diff_weight: 1.0}}, payload};
   const context = vm.createContext({
     console, URLSearchParams, Number, Map, Set, requestAnimationFrame:fn=>setTimeout(fn,0),
@@ -122,10 +121,8 @@ async function check(offline) {
   assert.match(elements.get('selectionInfo').innerHTML, /远端高差/);
   assert.match(elements.get('selectionInfo').innerHTML, /单叶符合度 I_L/);
   assert.match(elements.get('selectionInfo').innerHTML, /K-means 整株留出.*舒展/);
-  assert.match(elements.get('selectionInfo').innerHTML, /两种留出预测均与人工标注不同/);
-  assert.match(elements.get('selectionInfo').innerHTML, /46\.0% \/ 31\.5%/);
   assert.match(elements.get('selectionInfo').innerHTML, /最长中脉缺口占比.*12\.0%/);
-  assert.match(elements.get('plantIndexInfo').innerHTML, /1–4.*53\.5% \/ 93\.0%/);
+  assert.match(elements.get('plantIndexInfo').innerHTML, /77\.4.*72\.1.*82\.7/);
   assert.match(elements.get('angleSummary').innerHTML,/L2 估计角.*45\.0°.*参考角.*36\.0°.*偏差.*\+9\.0°.*角度得分.*80\.0/);
   assert.equal(reference.marker.size,7);
   const marker=plots.get('plot').find(t=>t.name==='当前叶片');
@@ -133,7 +130,6 @@ async function check(offline) {
   elements.get('featurePlot').handlers.plotly_click({points:[{customdata:reference.customdata[1]}]});
   await vm.runInContext('render()',context);
   assert.match(elements.get('angleSummary').innerHTML,/偏差.*-4\.0°/);
-  assert.doesNotMatch(elements.get('selectionInfo').innerHTML,/人工标注对照/);
 
   elements.get('classFilter').value = 'drooping';
   await elements.get('classFilter').onchange();
@@ -159,7 +155,7 @@ async function check(offline) {
   assert.equal(surfaces().length, 3);
   assert.equal(elements.get('classFilter').value, 'all');
   assert.equal(vm.runInContext('state.leaf', context), null);
-  for (const [filter, id] of [['gap',2],['area',3],['disagree',1],['lopo',3],['switch',2]]) {
+  for (const [filter, id] of [['gap',2],['area',3],['disagree',1],['lopo',3]]) {
     elements.get('reviewFilter').value=filter;
     await vm.runInContext('render()',context);
     assert.equal(surfaces().length,1);
