@@ -1,5 +1,7 @@
 # 从一株玉米的三维扫描到株型评分
 
+[手册首页](https://yuehuanian.github.io/maize-3d-phenotyping/)　·　[三维重建图解](https://yuehuanian.github.io/maize-3d-phenotyping/#c3)　·　[参数速查](https://yuehuanian.github.io/maize-3d-phenotyping/#c7)　｜　在线阅读，无需下载数据。
+
 **一片叶子从茎秆旁直立伸出，末端又弯了下来。它算紧缩、舒展，还是下垂？**
 
 这个项目把扫描得到的散点连成叶面，测出叶子在什么高度长出、向哪个方向伸展、占多大空间。程序再把各片叶放回整株，看冠层哪里宽、叶片互相遮挡多少，最后给出株型和叶形两个分数。

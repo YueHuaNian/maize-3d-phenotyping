@@ -1,0 +1,55 @@
+name: 发布玉米三维表型图解手册
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - README.md
+      - scripts/README.md
+      - docs/*.md
+      - docs/figures/*.png
+      - docs/build-guide.ps1
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 生成手册并检查内嵌图片
+        shell: pwsh
+        run: |
+          $guide = & ./docs/build-guide.ps1
+          $html = Get-Content -LiteralPath $guide -Raw -Encoding utf8
+          $count = [regex]::Matches($html, '<img [^>]*src="data:image/png;base64,').Count
+          $expected = @(Get-ChildItem docs/figures/*.png).Count
+          if (!$count -or $count -ne $expected) { throw "Embedded images: $count, expected: $expected" }
+          New-Item -ItemType Directory -Path _site | Out-Null
+          Copy-Item -LiteralPath $guide -Destination _site/index.html
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
