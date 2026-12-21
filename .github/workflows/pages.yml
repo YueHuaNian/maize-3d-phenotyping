@@ -8,6 +8,8 @@ on:
       - scripts/README.md
       - docs/*.md
       - docs/figures/*.png
+      - docs/viewer/plant.html
+      - docs/viewer/plant.json
       - docs/build-guide.ps1
       - .github/workflows/pages.yml
   workflow_dispatch:
@@ -35,6 +37,9 @@ jobs:
           $count = [regex]::Matches($html, '<img [^>]*src="data:image/png;base64,').Count
           $expected = @(Get-ChildItem docs/figures/*.png).Count
           if (!$count -or $count -ne $expected) { throw "Embedded images: $count, expected: $expected" }
+          if (!$html.Contains('id="plant"') -or !$html.Contains('id="plant-model">{"plant":"1-1-2"')) {
+            throw 'Missing embedded 3D specimen'
+          }
           New-Item -ItemType Directory -Path _site | Out-Null
           Copy-Item -LiteralPath $guide -Destination _site/index.html
       - uses: actions/upload-pages-artifact@v5

@@ -10,7 +10,14 @@ $docs = @(Get-Item -LiteralPath "$root/README.md") + $chapters + @(Get-Item -Lit
 $labels = @('从这里开始','处理全程','清理点云','重建叶面','测量表型','识别叶姿','计算得分','参数依据','运行与复核','参考资料','命令手册')
 $nav = for ($i=0; $i -lt $docs.Count; $i++) {
     '<a href="#c{0}"><small>{0:00}</small>{1}</a>' -f $i,$labels[$i]
+    if ($i -eq 0) { '<a href="#plant"><small>3D</small>旋转看玉米</a>' }
 }
+$model = Get-Content -Raw -Encoding utf8 -LiteralPath "$PSScriptRoot/viewer/plant.json"
+$scene = $model | ConvertFrom-Json
+if ($scene.plant -ne '1-1-2' -or $scene.leaves.Count -ne 6 -or $model.Contains('<')) {
+    throw 'Unexpected guide specimen'
+}
+$viewer = Get-Content -Raw -Encoding utf8 -LiteralPath "$PSScriptRoot/viewer/plant.html"
 $parts = for ($i=0; $i -lt $docs.Count; $i++) {
     $md = Get-Content -Raw -Encoding utf8 -LiteralPath $docs[$i].FullName
     # 图解版只保留参数表，完整推导见仓库内的第七章。
@@ -34,6 +41,10 @@ $parts = for ($i=0; $i -lt $docs.Count; $i++) {
         'src="data:image/png;base64,'+[Convert]::ToBase64String([IO.File]::ReadAllBytes($f))+'"'
     }
     $html = $html.Replace('<table>','<div class="wide"><table>').Replace('</table>','</table></div>')
+    if ($i -eq 0) {
+        if (!$html.Contains('<!-- plant-viewer -->')) { throw 'Missing viewer location in README' }
+        $html = $html.Replace('<!-- plant-viewer -->', $viewer.Replace('__PLANT_JSON__', $model.Trim()))
+    }
     $next = if ($i -lt 10) { $i+1 } else { 0 }
     '<section id="c{0}">{1}<footer><a href="#c0">返回首页</a><a href="#c{2}">{3} →</a></footer></section>' -f $i,$html,$next,$labels[$next]
 }
@@ -61,7 +72,7 @@ pre{padding:16px;background:#143e3b;color:white}pre code{background:none}footer{
 <main>$($parts -join [Environment]::NewLine)</main>
 <script>
 const links=[...document.querySelectorAll('nav a')];
-const sections=[...document.querySelectorAll('section')];
+const sections=[...document.querySelectorAll('section,#plant')];
 function highlight(){let current=sections.filter(s=>s.getBoundingClientRect().top<=120).pop()||sections[0];
 links.forEach(a=>a.classList.toggle('active',a.hash==='#'+current.id));}
 document.addEventListener('scroll',highlight,{passive:true});highlight();

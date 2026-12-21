@@ -1,6 +1,6 @@
 # 从一株玉米的三维扫描到株型评分
 
-[手册首页](https://yuehuanian.github.io/maize-3d-phenotyping/)　·　[三维重建图解](https://yuehuanian.github.io/maize-3d-phenotyping/#c3)　·　[参数速查](https://yuehuanian.github.io/maize-3d-phenotyping/#c7)　｜　在线阅读，无需下载数据。
+[手册首页](https://yuehuanian.github.io/maize-3d-phenotyping/)　·　**[旋转查看这株玉米](https://yuehuanian.github.io/maize-3d-phenotyping/#plant)**　·　[三维重建图解](https://yuehuanian.github.io/maize-3d-phenotyping/#c3)　·　[参数速查](https://yuehuanian.github.io/maize-3d-phenotyping/#c7)
 
 **一片叶子从茎秆旁直立伸出，末端又弯了下来。它算紧缩、舒展，还是下垂？**
 
@@ -9,6 +9,8 @@
 ![同一株玉米从点云、标出一片叶到按叶姿着色的三维重建](docs/figures/overview.png)
 
 三幅图都是植株 **1-1-2**，视角相同。中图的橙色只标出我们要追踪的 **1 号叶**。右图的颜色改为表示类别，沿着右上方的长叶看，它现在是绿色的舒展型。
+
+<!-- plant-viewer -->
 
 [跟着这片叶读完整个过程 →](docs/01-项目原理与技术路线.md)　·　[直接看运行方法](docs/08-运行与结果说明.md)　·　[查参数依据](docs/07-参数与依据.md)
 
@@ -57,7 +59,9 @@ python scripts/visualize.py --run-dir outputs/run_a --export-viewer outputs/run_
 
 ## 生成离线图解版
 
-在仓库根目录用 PowerShell 7 运行 `./docs/build-guide.ps1`，可生成或更新 `outputs/玉米三维表型图解.html`。把这一个文件复制到其他电脑即可阅读，12 张图已内嵌。图解版保留参数速查表，完整数学推导见 [第 07 章](docs/07-参数与依据.md)。
+在仓库根目录用 PowerShell 7 运行 `./docs/build-guide.ps1`，可生成或更新 `outputs/玉米三维表型图解.html`。把这一个文件复制到其他电脑即可阅读，12 张图和可旋转的单株模型已内嵌。图解版保留参数速查表，完整数学推导见 [第 07 章](docs/07-参数与依据.md)。
+
+手册中的模型只含 1-1-2 的六片叶面网格、叶姿类别和茎秆中心线。坐标已平移并等比缩放，茎秆线宽仅为方便观察。复现时，在手册示例批次完成分类和评分后运行 `python docs/viewer/export.py outputs/doc_example` 更新展示模型，再构建手册。测量请使用原批次的表型表。
 
 ## 阅读示例的范围
 

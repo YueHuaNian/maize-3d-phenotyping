@@ -1,0 +1,227 @@
+<style>
+#plant{scroll-margin-top:65px;border:1px solid #c9dfd7;border-radius:16px;overflow:hidden;margin:24px 0;background:white;color:#163e36;font-size:14px;line-height:1.6}
+#plant .tools,#plant .key{display:flex;align-items:center;flex-wrap:wrap;padding:12px 16px;gap:8px}
+#plant strong{margin-right:auto;font-size:16px}
+#plant button,#plant select{border:1px solid #bdd6ce;border-radius:8px;background:white;color:#105748;cursor:pointer;font:inherit;min-height:36px;padding:4px 10px}
+#plant button:hover,#plant select:hover{background:#e8f5ee}
+#plant :focus-visible{outline:3px solid #359580;outline-offset:-3px}
+#plant .scene{position:relative;background:radial-gradient(ellipse at 52% 48%,#fff,#ecf5f0);border-block:1px solid #deebe5}
+#plant canvas{display:block;width:100%;height:clamp(330px,56vh,560px);touch-action:none;cursor:grab}
+#plant canvas:active{cursor:grabbing}
+#plant .zoom{position:absolute;bottom:12px;right:12px;display:grid;gap:6px;text-align:center;font-size:12px}
+#plant .zoom button{font-size:20px;line-height:1.2}
+#plant .key{gap:6px 16px;padding-bottom:4px}
+#plant i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+#plant .help{margin:4px 16px 14px;font-size:13px;color:#48665b}
+@media(max-width:600px){#plant .tools{padding:10px;gap:6px}#plant strong{width:100%}#plant .key{gap:6px 10px}#plant button,#plant select{padding-inline:8px}#plant .zoom{right:6px}}
+@media print{#plant{display:none}}
+</style>
+<div id="plant" role="region" aria-label="玉米三维重建交互查看器">
+  <div class="tools">
+    <strong>植株 1-1-2　·　三维重建</strong>
+    <select aria-label="选择整株或单叶"><option>整株 · 6 片叶</option></select>
+    <button data-view="side">侧视</button>
+    <button data-view="top">俯视</button>
+    <button data-view="reset">复位</button>
+  </div>
+  <div class="scene">
+    <canvas tabindex="0" aria-label="玉米重建模型。方向键旋转，加减键缩放，Home 键复位" aria-describedby="plant-help">请使用支持 Canvas 的浏览器，或查看上方静态图。</canvas>
+    <div class="zoom">
+      <button data-view="in" aria-label="放大">+</button>
+      <output aria-label="放大比例">100%</output>
+      <button data-view="out" aria-label="缩小">−</button>
+    </div>
+  </div>
+  <div class="key">
+    <span><i style="background:#345da7"></i>紧缩</span>
+    <span><i style="background:#087962"></i>舒展</span>
+    <span><i style="background:#cb531d"></i>下垂</span>
+    <span><i style="background:#334e43"></i>茎秆中心线</span>
+  </div>
+  <p class="help" id="plant-help">拖动旋转，点入画面后用滚轮缩放，按住 Shift 拖动平移。手机双指可缩放和平移。试试选 1 号叶，再点「俯视」看它有多宽。</p>
+  <p class="help">细线只标出茎秆中心。叶片保留扫描支撑的范围，叶基和细线之间可能留有空隙。</p>
+</div>
+<script type="application/json" id="plant-model">__PLANT_JSON__</script>
+<script>
+(() => {
+  const root = document.getElementById('plant')
+  const canvas = root.querySelector('canvas')
+  const ctx = canvas.getContext('2d')
+  const select = root.querySelector('select')
+  const data = JSON.parse(document.getElementById('plant-model').textContent)
+  const colors = {convergent:[52,93,167], expanded:[8,121,98], drooping:[203,83,29]}
+  const labels = {convergent:'紧缩', expanded:'舒展', drooping:'下垂'}
+  const leaves = data.leaves.map(({pose,grid}, i) => {
+    select.add(new Option((i+1)+' 号叶 · '+labels[pose]))
+    return {grid, color:colors[pose]}
+  })
+  // 中心线画成细管以处理茎叶相互遮挡，半径只用于显示。
+  const stem = {color:[51,78,67], grid:data.stem.map(([x,y,z]) =>
+    Array.from({length:13}, (_,i) => [x+104*Math.cos(i*Math.PI/6), y+104*Math.sin(i*Math.PI/6), z]))}
+  let objects, center, radius, horizontal, vertical, yaw, pitch, zoom, panX, panY, scheduled
+  let pixels, depth, width, height
+  const home = Math.acos(.63)
+
+  function fit(view) {
+    const leaf = select.selectedIndex
+    objects = leaf ? [leaves[leaf-1]] : [stem,...leaves]
+    const points = objects.flatMap(o => o.grid.flat())
+    const bounds = [0,1,2].map(k => {
+      const values = points.map(p => p[k])
+      return [Math.min(...values), Math.max(...values)]
+    })
+    center = bounds.map(([a,b]) => (a+b)/2)
+    radius = Math.max(...points.map(([x,y,z]) => Math.hypot(x-center[0],y-center[1],z-center[2])))
+    horizontal = Math.max(...points.map(([x,y]) => Math.hypot(x-center[0],y-center[1])))
+    vertical = (bounds[2][1]-bounds[2][0])/2
+    yaw = home
+    pitch = view==='top' ? Math.PI/2 : 0
+    zoom = 1
+    panX = panY = 0
+    redraw()
+  }
+
+  // 像素深度测试使相交或重叠的叶片在任意视角下都能正确遮挡。
+  function triangle(a,b,c,color) {
+    const dx=b[0]-a[0], dy=b[1]-a[1], dz=b[2]-a[2]
+    const ex=c[0]-a[0], ey=c[1]-a[1], ez=c[2]-a[2]
+    const nx=dy*ez-dz*ey, ny=dz*ex-dx*ez, nz=dx*ey-dy*ex
+    if (Math.abs(nz)<.001) return
+    const light = Math.abs((-.3*nx-.48*ny+.82*nz)/Math.hypot(nx,ny,nz))
+    const gain = .66+.52*light, gloss = 34*light**6
+    const red = color[0]*gain+gloss, green = color[1]*gain+gloss, blue = color[2]*gain+gloss
+    const x0=Math.max(0,Math.ceil(Math.min(a[0],b[0],c[0])))
+    const y0=Math.max(0,Math.ceil(Math.min(a[1],b[1],c[1])))
+    const x1=Math.min(width-1,Math.floor(Math.max(a[0],b[0],c[0])))
+    const y1=Math.min(height-1,Math.floor(Math.max(a[1],b[1],c[1])))
+    for (let y=y0;y<=y1;y++) {
+      for (let x=x0;x<=x1;x++) {
+        const u=((x-a[0])*ey-(y-a[1])*ex)/nz
+        const v=((y-a[1])*dx-(x-a[0])*dy)/nz
+        if (u<0 || v<0 || u+v>1) continue
+        const z=a[2]+u*dz+v*ez, index=y*width+x
+        if (z<=depth[index]) continue
+        depth[index]=z
+        const k=index*4
+        pixels.data[k]=red
+        pixels.data[k+1]=green
+        pixels.data[k+2]=blue
+        pixels.data[k+3]=255
+      }
+    }
+  }
+
+  function draw() {
+    scheduled = false
+    const ratio = Math.min(2, 1600/canvas.clientWidth)
+    const w = Math.round(canvas.clientWidth*ratio), h = Math.round(canvas.clientHeight*ratio)
+    if (!w || !h) return
+    if (w!==width || h!==height) {
+      canvas.width=width=w
+      canvas.height=height=h
+      pixels=ctx.createImageData(w,h)
+      depth=new Float32Array(w*h)
+    }
+    depth.fill(-Infinity)
+    pixels.data.fill(0)
+    const s=Math.sin(yaw), c=Math.cos(yaw), t=Math.sin(pitch), f=Math.cos(pitch)
+    // 为横向旋转预留空间，竖向视野随俯仰角调整。
+    const extent = Math.min(radius, f*vertical+Math.abs(t)*horizontal)
+    const scale=.44*Math.min(width/horizontal,height/extent)*zoom
+    function project([x,y,z]) {
+      x-=center[0]; y-=center[1]; z-=center[2]
+      const d=s*x-c*y
+      return [width/2+ratio*panX+scale*(c*x+s*y), height/2+ratio*panY+scale*(t*d-f*z), scale*(f*d+t*z)]
+    }
+    for (const {grid,color} of objects) {
+      let prev
+      for (const row of grid) {
+        const cur=row.map(project)
+        if (prev) for (let i=1;i<cur.length;i++) {
+          triangle(prev[i-1],cur[i-1],prev[i],color)
+          triangle(prev[i],cur[i-1],cur[i],color)
+        }
+        prev=cur
+      }
+    }
+    ctx.putImageData(pixels,0,0)
+    root.querySelector('output').value = Math.round(zoom*100)+'%'
+  }
+
+  function redraw() {
+    if (!scheduled) {
+      scheduled=true
+      requestAnimationFrame(draw)
+    }
+  }
+  function magnify(factor, x=0, y=0) {
+    const next=Math.min(6, Math.max(.5,zoom*factor))
+    panX=x+(panX-x)*next/zoom
+    panY=y+(panY-y)*next/zoom
+    zoom=next
+    redraw()
+  }
+  function rotate(dx,dy) {
+    yaw-=dx
+    pitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,pitch+dy))
+    redraw()
+  }
+  const fingers=new Map()
+  function distance() {
+    const [a,b]=fingers.values()
+    return Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)
+  }
+  canvas.onpointerdown=e=>{
+    if (e.button!==0) return
+    canvas.focus({preventScroll:true})
+    canvas.setPointerCapture(e.pointerId)
+    fingers.set(e.pointerId,e)
+  }
+  canvas.onpointermove=e=>{
+    const prev=fingers.get(e.pointerId)
+    if (!prev) return
+    const dx=e.clientX-prev.clientX, dy=e.clientY-prev.clientY
+    const before=fingers.size===2 && distance()
+    fingers.set(e.pointerId,e)
+    if (before && distance()) {
+      const [a,b]=fingers.values()
+      const box=canvas.getBoundingClientRect()
+      panX+=dx/2
+      panY+=dy/2
+      magnify(distance()/before,(a.clientX+b.clientX-box.width)/2-box.left,
+              (a.clientY+b.clientY-box.height)/2-box.top)
+    } else if (fingers.size===1 && e.shiftKey) {
+      panX+=dx
+      panY+=dy
+      redraw()
+    } else if (fingers.size===1) rotate(dx*.012,dy*.012)
+  }
+  canvas.onlostpointercapture=canvas.onpointercancel=canvas.onpointerup=e=>fingers.delete(e.pointerId)
+  canvas.addEventListener('wheel', e=>{
+    if (document.activeElement!==canvas || e.ctrlKey) return
+    e.preventDefault()
+    magnify(Math.exp(-Math.sign(e.deltaY)*.12),e.offsetX-canvas.clientWidth/2,e.offsetY-canvas.clientHeight/2)
+  },{passive:false})
+  canvas.onkeydown=e=>{
+    const keys={
+      ArrowLeft:()=>rotate(-.15,0), ArrowRight:()=>rotate(.15,0),
+      ArrowUp:()=>rotate(0,-.15), ArrowDown:()=>rotate(0,.15),
+      '+':()=>magnify(1.2), '=':()=>magnify(1.2), '-':()=>magnify(1/1.2), Home:()=>fit()
+    }
+    if (e.ctrlKey || e.metaKey || !Object.hasOwn(keys,e.key)) return
+    e.preventDefault()
+    keys[e.key]()
+  }
+  select.onchange=()=>fit()
+  for (const button of root.querySelectorAll('button')) {
+    button.onclick=()=>{
+      const view=button.dataset.view
+      if (view==='in' || view==='out') return magnify(view==='in' ? 1.25 : .8)
+      if (view==='reset') select.selectedIndex=0
+      fit(view)
+    }
+  }
+  new ResizeObserver(redraw).observe(canvas)
+  fit()
+})()
+</script>
