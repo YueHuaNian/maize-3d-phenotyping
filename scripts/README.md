@@ -1,6 +1,6 @@
 # 运行脚本与结果目录
 
-[项目首页](../README.md) · [技术路线](../docs/路线.md) · [结果解读](../docs/method.md) · [研究验证](../src/maize_leaf/experiments/README.md)
+[项目首页](../README.md) · [技术路线](../docs/01-项目原理与技术路线.md) · [结果解读](../docs/08-运行与结果说明.md)
 
 从仓库根目录运行以下命令。想先看一片叶，运行单株示例。想得到整株排名，使用同一批植株依次完成重建、表型提取、分类和评分。已有结果时，从需要更新的那一步开始即可。
 
@@ -12,10 +12,8 @@
 | 已有连续模型，想重新限定叶缘 | [refine_surface_support.py](refine_surface_support.py) | 修正前后的叶面积、远离扫描点的面积比例 |
 | 已重建的整株模型 | [extract_traits.py](extract_traits.py) | 基部角度、远端高差、投影面积和冠层包络 |
 | 同一批植株的逐叶表 | [classify_leaf_pose.py](classify_leaf_pose.py) | 三类叶姿、规则修正和按株留出预测 |
-| 表型三张表和逐叶分类表 | [compute_index.py](compute_index.py) | 分项得分、总分、排名与稳定性 |
+| 表型三张表和逐叶分类表 | [compute_index.py](compute_index.py) | 分项得分、总分、排名与复核清单 |
 | 模型、分类或指数结果 | [visualize.py](visualize.py) | 三维选叶、原始点云、插值与外推区域 |
-| 人工叶姿标签 | [标定形态规则](calibrate_pose_from_manual_labels.py) 或 [比较监督模型](benchmark_supervised_pose_classifiers.py) | 按株留出的分类表现 |
-| 两版模型或一项验证问题 | [validate.py](validate.py) 和 [plot_validation.py](plot_validation.py) | 逐叶误差、配对差异、诊断图 |
 | 代码修改 | [run_tests.py](run_tests.py) | Python 回归测试和查看器交互测试 |
 
 ## 第一次运行
@@ -27,7 +25,7 @@ python -m pip install -r requirements.txt
 python scripts/run_tests.py
 ```
 
-输入格式见[数据准备](../README.md#阶段一-数据准备)。下面用 `1-1-2` 举例，换成自己的 TXT 和 CSV 共有的文件主名。`--no-prior-calibration` 跳过对整批叶片的先验估计，适合快速检查配对、坐标和网格。
+输入格式见[数据准备](../docs/01-项目原理与技术路线.md#输入文件)。下面用 `1-1-2` 举例，换成自己的 TXT 和 CSV 共有的文件主名。`--no-prior-calibration` 跳过对整批叶片的先验估计，适合快速检查配对、坐标和网格。
 
 ```bash
 python scripts/run.py --input-root dataset --plant 1-1-2 --no-prior-calibration --output outputs/demo
@@ -79,14 +77,13 @@ python scripts/visualize.py --run-dir outputs/run_a --export-viewer outputs/run_
 | 目的 | 参数与默认值 | 需要更新 |
 |---|---|---|
 | 改变建模网格密度 | `run.py --nu 90 --nv 25`，TPS 初始代表点上限 `--max-tps-points 700` | 从模型开始，重跑后续各步 |
-| 对照基部取样窗口 | `extract_traits.py --basal-span-frac 0.15`，输入比例，15% 写成 `0.15` | 表型、分类、评分和展示 |
+| 设置基部取样窗口 | `extract_traits.py --basal-span-frac 0.15`，输入比例，15% 写成 `0.15` | 表型、分类、评分和展示 |
 | 调整曲率计算区域 | `--margin-trim 0.05` 表示左右各裁去宽度的 5% | 至少重算表型。若要保留完整来源记录，同步更新下游结果 |
 | 调整光栅精度 | 五方向 `--zbuf-resolution 360`，46 方向 `--turtle-resolution 160` | 表型及受影响的下游结果 |
 | 改变分类特征权重 | `classify_leaf_pose.py --height-weight 1 --far-height-diff-weight 1 --seed 42` | 分类、评分和展示 |
 | 改变株型与叶形的配比 | `compute_index.py --alpha 0.5`，例如 `0.6` 表示株型占 60% | 评分和展示 |
-| 改变重复检验次数 | `--n-trials 200 --n-boot 500 --n-dirichlet 100 --seed 2026` | 重新生成指数报告与诊断图 |
 
-默认在读取每片叶时一并计算窗口对照。用 `--skip-sensitivity` 可跳过对照，保留主表型。用 `--skip-turtle46` 可让受光评分使用五方向结果。两项开关和光栅分辨率记录在 `traits_metadata.json` 中。`--no-entropy` 会缺少默认分类所需的有效俯仰熵，适合单独检查几何量。
+用 `--skip-turtle46` 可让受光评分使用五方向结果。该开关和光栅分辨率记录在 `traits_metadata.json` 中。`--no-entropy` 会缺少默认分类所需的有效俯仰熵，适合单独检查几何量。
 
 ### 从旧模型修正支撑域
 
@@ -110,85 +107,33 @@ plant_2-4-2,1,1
 plant_2-4-2,5,1
 ```
 
-下面在同一批模型和表型上比较两种方法。示例把人工标签放在 `outputs/manual_labels/leaf_pose_manual_labels_template.csv`。第一组命令更新 `run_a` 的分类表、K-means 评分和查看器，增加 LDA 对照。第二组复用同一份表型，把采用 LDA 类别的结果另存到 `run_a/lda/`。
+已有同批表型和人工标签时，可将 LDA 分类、评分和页面写到单独的批次目录。
 
 ```bash
-python scripts/classify_leaf_pose.py --run-dir outputs/run_a --manual-labels outputs/manual_labels/leaf_pose_manual_labels_template.csv
-python scripts/compute_index.py --run-dir outputs/run_a
-python scripts/visualize.py --run-dir outputs/run_a --export-viewer outputs/run_a/viewer
-
 python scripts/classify_leaf_pose.py --run-dir outputs/run_a/lda --traits-csv outputs/run_a/traits/leaf_traits.csv --classifier lda --manual-labels outputs/manual_labels/leaf_pose_manual_labels_template.csv
-python scripts/compute_index.py --run-dir outputs/run_a/lda --phenotypes-dir outputs/run_a/traits --manual-labels outputs/manual_labels/leaf_pose_manual_labels_template.csv
+python scripts/compute_index.py --run-dir outputs/run_a/lda --phenotypes-dir outputs/run_a/traits
 python scripts/visualize.py --run-dir outputs/run_a/lda --root outputs/run_a/models --export-viewer outputs/run_a/lda/viewer
 ```
 
-打开两个目录里的 `viewer/index.html`，先看标题所示的分类方法，再比较同一株的综合分和排名。单株页面的“着色”菜单用于在同一张曲面上看两种分类，切换颜色时排名保持不变。
+打开 `outputs/run_a/lda/viewer/index.html`。切换叶姿着色只改变显示，评分使用分类时选定的方法。
 
 | 要核对什么 | 文件与字段 |
 |---|---|
-| 两种分类与人工判断的一致程度 | `classes/classification_report.json` 中的 `manual_comparison` 和 `paired_holdout` |
 | 哪一列类别实际参与评分 | `classes/leaf_classifications.csv` 中的 `pose_method` 和 `pose_class` |
-| 是哪些叶片改变了两套排名 | 比较两份 `index/leaf_ideotype_index.csv` 的 `pose_class`，再看整株表的 `s_composition` |
-| 扰动后排名是否稳定 | `index/index_report.json` 中的 `validations.perturbation.rank_scenarios`，见[各情景的计算方法](../docs/method-basis.md#重新判类会怎样影响排名) |
 
-LDA 对已标注植株使用外层留出预测。训练报告同时保存各折参数和全量参数。评分阶段提供原训练标签文件时，还会按各折原来的收缩系数重拟合 LDA。省略标签仍可运行固定标签和固定模型两组扰动。原型重新拟合只适用于在当前批次学习的 K-means。
+LDA 对已标注植株使用外层留出预测。训练报告同时保存各折参数和全量参数。
 
 ### 用已有模型预测新植株
 
 给另一批或单株预测时，先把新批次重建和表型提取到 `outputs/run_b`。使用下列命令复用已经保存的缩放参数、原型和判别系数。新植株使用全量拟合的 LDA，若编号与训练株相同则沿用相应留出折。请为不同植株使用不同编号。
 
 ```bash
-python scripts/classify_leaf_pose.py --run-dir outputs/run_b --classifier lda --model-report outputs/run_a/classes/classification_report.json
+python scripts/classify_leaf_pose.py --run-dir outputs/run_b --classifier lda --model-report outputs/run_a/lda/classes/classification_report.json
 python scripts/compute_index.py --run-dir outputs/run_b
 python scripts/visualize.py --run-dir outputs/run_b --export-viewer outputs/run_b/viewer
 ```
 
-要复用五因素原型，将 `--classifier lda` 改为 `--classifier kmeans`。复用 LDA 需要训练报告中已有 `lda` 字段。`--model-report` 与 `--manual-labels` 二选一。名次只在本轮的植株之间计算，单株批次可比较分项得分，若要比较多株的名次，应把它们放进同一评分批次。
-
-### 用人工标签复算排名
-
-想复现[首页的人工标签排名](../README.md#14-株玉米的完整评分与排名)，需要直接按人工类别统计每株的三类数量。上面的 `--manual-labels` 用于训练和评价模型，评分仍使用模型预测。下面的代码用项目的标签读取函数校验并对齐植株与叶号，再生成独立的三列分类表。
-
-在仓库根目录运行这段 Python 代码。它只读取现有表型和人工标签，并新建 `manual/` 目录。如果该目录已存在，请为这次对照另选目录。
-
-```python
-from pathlib import Path
-import sys
-
-sys.path.insert(0, "src")
-from maize_leaf.classification import CLASS_NAMES
-from maize_leaf.io import read_csv, write_csv
-from maize_leaf.supervised import load_labels
-
-run = Path("outputs/run_a")
-rows = read_csv(run / "traits/leaf_traits.csv")
-labels = load_labels(rows, "outputs/manual_labels/leaf_pose_manual_labels_template.csv")
-manual = run / "manual"
-manual.mkdir()
-write_csv(manual / "manual_classes.csv", [
-    dict(plant_id=row["plant_id"], leaf_id=row["leaf_id"], cluster_kmeans=CLASS_NAMES[label])
-    for row, label in zip(rows, labels, strict=True)
-])
-```
-
-再用相同表型和权重评分，输出到单独目录。
-
-```bash
-python scripts/compute_index.py --run-dir outputs/run_a --classification-csv outputs/run_a/manual/manual_classes.csv --output outputs/run_a/manual/index
-```
-
-独立 CSV 沿用兼容列名 `cluster_kmeans`，因此输出中的 `pose_method` 会显示 `kmeans`。核对来源时看 `index_report.json` 的 `input_paths.classification_csv`，本例应指向 `manual_classes.csv`。这份表没有模型参数，扰动检验只计算固定标签情景。对照两份 `plant_ideotype_index.csv` 时，同株叶形指数应保持相同，组成项随类别数量变化。
-
-### 人工标注与监督模型
-
-下面两个研究脚本复现本项目 14 株、90 片叶的实验设计，检查三类数量为 6、74、10。标签表还应包含 `uncertain` 和 `note`。两者都读取本批次表型，规则标定还读取本批次的 K-means 分类。
-
-```bash
-python scripts/calibrate_pose_from_manual_labels.py --run-dir outputs/run_a
-python scripts/benchmark_supervised_pose_classifiers.py --run-dir outputs/run_a
-```
-
-第一个命令把规则标定结果写入 `outputs/run_a/manual_calibration/`，第二个命令把监督模型对比写入其中的 `supervised_benchmark/`。默认标签表为 `outputs/manual_labels/leaf_pose_manual_labels_template.csv`，可用 `--manual-labels` 更换。省略批次目录时沿用 `outputs/manual_calibration_2026-11-27/`。可用 `--output` 另存，避免覆盖已有报告。先看 `summary.md` 和 `model_comparison.csv` 的嵌套留一结果，再看逐叶预测。
+要复用五因素原型，将 `--classifier lda` 改为 `--classifier kmeans`，并指定相应的训练报告。复用 LDA 需要训练报告中已有 `lda` 字段。`--model-report` 与 `--manual-labels` 二选一。名次只在本轮的植株之间计算，单株批次可比较分项得分，若要比较多株的名次，应把它们放进同一评分批次。
 
 ## 常见问题
 
@@ -198,6 +143,5 @@ python scripts/benchmark_supervised_pose_classifiers.py --run-dir outputs/run_a
 | 查看器能看网格却没有类别或指数 | `--root`、`--classification-csv`、`--index-dir` 是否指向同一批数据。`--list` 可核对模型编号 |
 | 有重复键或缺少分类记录 | 对照两张表中的 `plant_id` 和 `leaf_id`，检查是否混入旧结果或只重跑了部分叶片 |
 | 新旧排名差异很大 | 先对照 `index_report.json` 的输入路径、哈希和权重，再分开比较单叶、组分和排名 |
-| 需要做遮挡留出或生成论文用图 | 先读[实验操作手册](../src/maize_leaf/experiments/README.md)，按实验指定数据和输出目录 |
 
 主流程脚本的完整选项可用 `--help` 查阅，例如 `python scripts/compute_index.py --help`。

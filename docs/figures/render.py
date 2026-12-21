@@ -1,0 +1,317 @@
+"""从同一批真实模型生成中文手册插图。用法见第 08 章。"""
+import argparse
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".cache" / "matplotlib"))
+import matplotlib as mpl
+mpl.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.collections import PolyCollection
+from matplotlib import font_manager
+import numpy as np
+from scipy.spatial import cKDTree
+from maize_leaf.io import discover, load_pair, read_csv
+from maize_leaf.geometry import _euclidean_clusters, clean_leaf_points, project_points_to_curve
+from maize_leaf.morphology import extract_width_profile
+from maize_leaf.surface import MaizeLeafModel
+from maize_leaf.batch import verify_viewer_inputs, traits_metadata
+from maize_leaf.traits import load_stem_spline, stem_tangent_at_point, _basal_surface_tangent_from_grid
+from maize_leaf.ideotype import ideal_envelope_radius, ideal_leaf_targets_at_height
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("run", type=Path)
+parser.add_argument("--qa", type=Path, help="审查脚本所在目录，可选")
+parser.add_argument("--font", default="Microsoft YaHei")
+args = parser.parse_args()
+run = args.run.resolve()
+out = Path(__file__).resolve().parent
+qa = run / "figure_checks"
+qa.mkdir(exist_ok=True)
+if args.qa:
+    sys.path.insert(0, str(args.qa))
+    from audit_panel_alignment import require_matplotlib_panel_alignment
+font_manager.findfont(args.font, fallback_to_default=False)
+ink, jade, gold, blue, rust, fog = "#173843", "#087962", "#CB531D", "#345DA7", "#A63F62", "#DBE8E7"
+mpl.rcParams.update({"font.family": "sans-serif", "font.sans-serif": [args.font, "Arial"], "svg.fonttype": "none", "font.size": 12, "text.color": ink,
+    "axes.labelcolor": ink, "axes.titlecolor": ink, "axes.titleweight": "bold",
+    "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#94A7AB",
+    "axes.unicode_minus": False, "pdf.fonttype": 42, "xtick.color": ink, "ytick.color": ink})
+pid = "1-1-2"
+verify_viewer_inputs(run/"models", run/"classes/leaf_classifications.csv", run/"index")
+traits_metadata(run/"traits/leaf_traits.csv")
+plant = load_pair(*next(p for p in discover(ROOT/"dataset") if p[0] == pid))
+folder = run/"models"/f"plant_{pid}"
+stem = load_stem_spline(folder/"stem_centerline.json")
+classes = read_csv(run/"classes/leaf_classifications.csv")
+scores = read_csv(run/"index/plant_ideotype_index.csv")
+plants = [r for r in scores if r["plant_id"] == pid]
+assert len(plants) == 1
+ps = plants[0]
+cs = {int(x["leaf_id"]):x for x in classes if x["plant_id"] == pid}
+models = {k:MaizeLeafModel.load(folder/f"leaves/leaf_{k:02d}_model.npz") for k in cs}
+model = models[1]
+colors = dict(convergent=blue, expanded=jade, drooping=gold)
+xyz = plant.xyz
+raw = xyz[plant.labels == 1]
+clean = clean_leaf_points(raw)[0]
+cluster = _euclidean_clusters(raw)[0]
+assert len(raw) == len(np.unique(raw, axis=0))
+removed = raw[cKDTree(clean).query(raw)[0] > 1e-10]
+side = np.array([[.63, 0], [np.sqrt(1-.63**2), 0], [0, 1]])
+def page(width, height, count=1):
+    fig, axes = plt.subplots(1, count, figsize=(width,height), squeeze=False)
+    fig.subplots_adjust(left=.04, right=.96, top=.85, bottom=.11, wspace=.13)
+    return fig, axes[0]
+
+def save(name):
+    fig.canvas.draw()
+    if args.qa and len(fig.axes) > 1:
+        require_matplotlib_panel_alignment(fig, json_out=qa/f"{name}.json", strict=True)
+    fig.savefig(out/f"{name}.png", dpi=300)
+    if args.qa:
+        fig.savefig(qa/f"{name}.pdf", dpi=300)
+        fig.savefig(qa/f"{name}.svg", dpi=300)
+    plt.close(fig)
+
+def frame(ax, p, title, pad=.07):
+    low, high = p.min(axis=0), p.max(axis=0)
+    mid = (low+high)/2
+    d = (high-low)*(.5+pad)
+    ratio = ax.get_window_extent().width/ax.get_window_extent().height
+    d[0] = max(d[0], d[1]*ratio)
+    d[1] = d[0]/ratio
+    ax.set(xlim=(mid[0]-d[0],mid[0]+d[0]),ylim=(mid[1]-d[1],mid[1]+d[1]))
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_axis_off()
+    ax.set_title(title, fontsize=14, pad=9)
+
+def mesh(ax, m, proj, color, grid=False):
+    sv, f = m.mesh_grid(70,17)
+    v = m.evaluate(sv)
+    depth = v @ np.cross(proj[:,0],proj[:,1])
+    faces = f[np.argsort(depth[f].mean(axis=1))]
+    ax.add_collection(PolyCollection((v @ proj)[faces], facecolors=color,
+        edgecolors="#BCDFD3" if grid else color, linewidths=.26, rasterized=True))
+
+def note(label):
+    fig.text(.5,.04,label,ha="center",va="center",fontsize=11)
+
+fig, axes = page(11,4.8,3)
+for i,(ax,title) in enumerate(zip(axes,["01   扫描点","02   标出 1 号叶","03   按叶姿着色"])):
+    frame(ax,xyz[plant.labels>=0] @ side,title)
+    if i<2:
+        ax.scatter(*(xyz @ side).T,s=1.05,color=ink if i==0 else "#A1B4B8",alpha=.8,lw=0,rasterized=True)
+        if i:
+            ax.scatter(*(raw @ side).T,s=.8,color=gold,lw=0,rasterized=True)
+    else:
+        ax.plot(*(stem[3] @ side).T,color=ink,lw=3)
+        for k,m in models.items():
+            mesh(ax,m,side,colors[cs[k]["pose_class"]])
+note(f"植株 {pid}     /     {len(xyz):,} 个扫描点     /     {len(cs)} 片叶     /     蓝色为紧缩，绿色为舒展，橙色为下垂")
+save("overview")
+
+# 选取叶片实际跨度最大的两个正交方向，三幅图共用视角。
+proj = np.linalg.svd(clean-clean.mean(axis=0),full_matrices=False)[2][:2].T
+center = model.evaluate(np.c_[np.linspace(0,model.length,180),np.zeros(180)])
+if ((center[-1]-center[0])@proj)[0] < 0:
+    proj[:,0] *= -1
+if proj[2,1] < 0:
+    proj[:,1] *= -1
+fig,(ax,) = page(10,4.5)
+frame(ax,raw@proj,"叶号 1   /   哪些点没有进入拟合？")
+ax.scatter(*(clean@proj).T,s=2,color=jade,alpha=.6,lw=0,rasterized=True)
+ax.scatter(*(removed@proj).T,s=16,facecolor="none",edgecolor=gold,lw=.95)
+note(f"绿色保留 {len(clean):,} 点      橙圈剔除 {len(removed)} 点      其中连通筛选去除 {len(raw)-len(cluster)} 点，局部滤波去除 {len(cluster)-len(clean)} 点")
+save("clean")
+
+fig,axes=page(11,3.45,2)
+for i,ax in enumerate(axes):
+    frame(ax,clean@proj,["把曲面中心线叠回扫描点","把相邻的横截面连成叶面"][i])
+    if not i:
+        ax.scatter(*(clean@proj).T,s=1,color=jade,alpha=.6,lw=0,rasterized=True)
+    else:
+        mesh(ax,model,proj,jade,True)
+    ax.plot(*(center@proj).T,color=gold,lw=2)
+    ax.scatter(*(center[0]@proj),s=43,color=ink,zorder=5)
+note("黑点为叶基，橙线为拟合叶面的中心轨迹。网格为显示而简化。")
+save("surface")
+
+# 用保存的参考中脉和局部坐标系重现分段。三幅图始终追踪同三段。
+length = model.length_obs
+stations = project_points_to_curve(clean, model.midrib, length)
+_, transverse, normal = model.frame.evaluate(stations)
+offset = clean - model.midrib(stations)
+lateral = np.sum(offset * transverse, axis=1)
+height = np.sum(offset * normal, axis=1)
+profile = extract_width_profile(stations, lateral, length)
+edges = np.linspace(0, length, 33)
+assert np.allclose(profile["s"], (edges[1:] + edges[:-1]) / 2)
+assert np.allclose(profile["s"], model.width_s[1:-1])
+cuts = [(2, "A", blue), (9, "B", jade), (29, "C", rust)]
+
+def strip(i):
+    mask = (stations >= edges[i]) & (stations <= edges[i+1])
+    assert mask.sum() == profile["counts"][i]
+    return mask
+
+fig, (ax,) = page(10, 4.8)
+cloud = clean @ proj
+rib = model.midrib(np.linspace(0, length, 240)) @ proj
+frame(ax, cloud, "从叶基出发，沿橙线选出三段", pad=.13)
+ax.scatter(*cloud.T, s=3, color="#95ACB1", lw=0, alpha=.68, rasterized=True)
+ax.plot(*rib.T, color=gold, lw=2.2, zorder=3)
+ax.scatter(*rib[0], s=54, color=ink, zorder=4)
+for i, letter, color in cuts:
+    points = cloud[strip(i)]
+    ax.scatter(*points.T, s=7, color=color, lw=0, zorder=2)
+    xy = points[np.argmax(points[:, 1])]
+    label_offset = (33, 49) if letter == "C" else (0, 24)
+    ax.annotate(f"{letter}   第 {i+1} 段", xy=xy, xytext=label_offset, textcoords="offset points",
+                ha="center", color=color, weight="bold", arrowprops=dict(arrowstyle="-", color=color))
+note("深色点为叶基，橙线为参考中脉。彩色点是下图要放大的三个窄带。")
+save("midrib")
+
+fig, axes = page(11, 3.4, 3)
+fig.subplots_adjust(left=.04, right=.96, top=.83, bottom=.22, wspace=.10)
+for ax, (i, letter, color) in zip(axes, cuts):
+    selected = strip(i)
+    x = profile["s"][i]
+    _, b, n = model.frame.evaluate(np.array([x]))
+    cut = model.evaluate(np.c_[np.full(101, x), np.linspace(-1, 1, 101)]) - model.midrib(x)
+    ax.set(xlim=(-.10, .10), ylim=(-.06, .06))
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_axis_off()
+    ax.set_title(f"{letter}   第 {i+1} 段   /   {selected.sum()} 个点", color=color, fontsize=13)
+    ax.scatter(lateral[selected], height[selected], s=13, color=color, alpha=.55, lw=0)
+    ax.plot(cut @ b[0], cut @ n[0], color=ink, lw=1.8)
+    left, right = -profile["w_left"][i], profile["w_right"][i]
+    ax.annotate("", xy=(left, -.025), xytext=(right, -.025),
+                arrowprops=dict(arrowstyle="|-|", color=color, lw=1.6, shrinkA=0, shrinkB=0))
+    ax.text((left+right)/2, -.047, f"宽 {right-left:.4f}", color=color, ha="center")
+note("三图比例相同。彩点表示窄带内的扫描点，深色线表示最后拟合的截面，标尺表示分位数估出的宽度。")
+save("sections")
+
+fig, (ax,) = page(10, 4.7)
+fig.subplots_adjust(left=.12, right=.96, top=.80, bottom=.20)
+fig.text(.06, .91, "沿中脉走，叶宽怎样变化？", fontsize=16, weight="bold")
+grid = np.linspace(0, model.length, 90)
+ax.scatter(100*profile["s"]/length, profile["w_obs"], s=26, color=ink, label="分段估计", zorder=3)
+ax.plot(100*grid/length, model.blade.width(grid), color=gold, lw=2.2, ls="--", label="叶形公式")
+ax.plot(100*grid/length, model.width(grid), color=jade, lw=2, label="最终模型")
+for i, letter, color in cuts:
+    x, y = 100*profile["s"][i]/length, profile["w_obs"][i]
+    ax.scatter(x, y, s=70, color=color, edgecolor="white", zorder=4)
+    ax.annotate(letter, (x, y), xytext=(0, 12 if letter == "B" else -20), textcoords="offset points",
+                ha="center", color=color, weight="bold")
+ax.set(xlim=(0, 100), ylim=(0, .18), yticks=[0, .04, .08, .12, .16],
+       xlabel="从叶基到观测末端的相对位置（%）", ylabel="叶宽（扫描单位）")
+ax.legend(frameon=False, ncols=3, loc="upper right", bbox_to_anchor=(1, 1.24))
+save("width")
+
+# 在两向量张成的平面内画夹角，避免屏幕投影改变读数。
+ss,vv=np.linspace(0,.15*model.length_obs,16),np.linspace(-.8,.8,17)
+uv=np.stack(np.meshgrid(ss,vv,indexing="ij"),axis=-1)
+patch=model.evaluate(uv.reshape(-1,2)).reshape(16,17,3)
+leaf_dir,_=_basal_surface_tangent_from_grid(patch,ss,vv)
+up=stem_tangent_at_point(*stem[:3],center[0])[2]
+angle=np.arccos(np.clip(up@leaf_dir,-1,1))
+assert abs(np.degrees(angle)-float(cs[1]["stem_leaf_angle_deg"]))<1e-6
+fig,axes=page(10,4.2,2)
+frame(axes[0],clean@proj,"橙色区域用于测角")
+mesh(axes[0],model,proj,"#AFD8CA")
+axes[0].scatter(*(patch.reshape(-1,3)@proj).T,s=5,lw=0,color=gold)
+ax=axes[1]
+frame(ax,np.array([[-.72,-.33],[1.35,1.4]]),"把两个方向移到同一起点",.01)
+for a,col in [(0,ink),(angle,gold)]:
+    ax.annotate("",xy=(np.sin(a),np.cos(a)),xytext=(0,0),arrowprops=dict(arrowstyle="->",color=col,lw=3))
+t=np.linspace(0,angle,50)
+ax.plot(.52*np.sin(t),.52*np.cos(t),color=blue,lw=2)
+ax.text(-.06,1.0,"局部茎秆方向",ha="right")
+ax.text(np.sin(angle)+.04,np.cos(angle),"叶基方向",color=gold)
+ax.text(.71,.44,f"{np.degrees(angle):.2f}°",color=blue,fontsize=16,ha="center")
+note("取观测长度参数的前 15%，横向取中间 80%。右图在两个方向所在的平面内绘制。")
+save("angle")
+
+def chart(title, h=4.4):
+    fig, (ax,) = page(10,h)
+    fig.subplots_adjust(left=.16,right=.95,top=.81,bottom=.21)
+    fig.text(.06,.91,title,fontsize=16,weight="bold")
+    ax.grid(color=fog,lw=.7)
+    ax.set_axisbelow(True)
+    return fig, ax
+
+env=[r for r in read_csv(run/"traits/plant_envelopes.csv") if r["plant_id"]==pid]
+h=np.array([float(r["h_mid"]) for r in env])
+r=np.array([float(r["radius_q95"]) for r in env])
+r/=np.nanmax(r)
+fig,ax=chart("从下往上看，哪一层最宽？",5)
+ax.plot(ideal_envelope_radius(h),h,"--",lw=2,color=gold,label="设定的参考轮廓")
+ax.plot(r,h,"o-",color=jade,label=f"{pid} 的重建轮廓")
+ax.set(xlim=(0,1.1),ylim=(0,1),xlabel="相对半径（最宽层 = 1）",ylabel="整株相对高度")
+fig.subplots_adjust(right=.73)
+ax.legend(frameon=False,loc="upper left",bbox_to_anchor=(1,1))
+save("canopy")
+
+fig,ax=chart(f"叶号 1 的茎叶角很小，为什么仍归为舒展型？",5.2)
+for (c,col),lab,marker in zip(colors.items(),["紧缩","舒展","下垂"],["^","o","s"]):
+    rows=[x for x in classes if x["pose_class"]==c]
+    ax.scatter([float(x["stem_leaf_angle_deg"]) for x in rows],
+               [float(x["rel_projected_area"]) for x in rows],s=42,marker=marker,
+               color=col,edgecolors="white",linewidths=.45,label=f"{lab}  {len(rows)}")
+x,y=float(cs[1]["stem_leaf_angle_deg"]),float(cs[1]["rel_projected_area"])
+ax.scatter([x],[y],s=165,facecolors="none",edgecolors=ink,lw=1.6)
+ax.axhline(.5,color="#77868B",ls="--",lw=1)
+ax.set(xlabel="茎叶角（度）",ylabel="同株相对投影面积",ylim=(-.04,1.08))
+ax.legend(frameon=False,loc="upper left",bbox_to_anchor=(1,.98))
+fig.subplots_adjust(right=.79)
+note("黑圈标出示例叶。虚线是紧缩候选的面积上限，图中仅展示五个分类特征中的两个。")
+save("pose")
+
+fig,ax=chart(f"植株 {pid}   /   哪一项拉低了综合分？",4.9)
+labels=["冠层轮廓","几何受光","叶姿组成","株型指数","叶形指数","综合指数"]
+vals=[100*float(ps[k]) for k in ["s_envelope","s_light","s_composition"]]
+vals.extend(float(ps[k]) for k in ["arch_index_ia","leaf_index_il","composite_index_i"])
+y=[6,5,4,2.7,1.7,.4]
+ax.barh(y,vals,color=[gold,jade,jade,blue,blue,ink],height=.58)
+ax.set_yticks(y,labels)
+ax.set(xlim=(0,109),xticks=range(0,101,20))
+ax.grid(False)
+for yy,v in zip(y,vals):
+    ax.text(v+1.1,yy,f"{v:.2f}",va="center")
+note("前 3 项取平均得到株型指数。株型指数和叶形指数各占综合分的 50%。")
+save("score")
+
+
+fig,ax=chart(f"植株 {pid}   /   哪些叶片要回到点云检查？",4.5)
+leaves=read_csv(run/"traits/leaf_traits.csv")
+leaves=[r for r in leaves if r["plant_id"]==pid]
+for j,(k,name,col) in enumerate([("support_far_area_fraction","远离扫描点的面积占比",blue),
+                                ("midrib_gap_fraction","最长中脉缺口占比",gold)]):
+    ax.bar(np.arange(len(leaves))+.18*(2*j-1),[float(r[k])*100 for r in leaves],.34,label=name,color=col)
+ax.axhline(5,ls="--",color=ink,lw=1.3)
+ax.set_xticks(range(len(leaves)),["叶 "+r["leaf_id"] for r in leaves])
+ax.set_ylabel("占比（%）")
+ax.xaxis.grid(False)
+ax.legend(frameon=False,ncol=2,loc="lower center",bbox_to_anchor=(.5,.97))
+fig.subplots_adjust(top=.75)
+note("虚线为两项各自的复核阈值（5%）。清单还包括分类标记，可能比图中超线的叶片更多。")
+save("review")
+
+fig,ax=chart("同一个茎叶角，长在不同高度时，参考角也会变",4.8)
+ax.grid(False)
+heights=np.linspace(0,1,101)
+ax.plot(heights,[ideal_leaf_targets_at_height(h)["theta_target_deg"] for h in heights],
+        color=gold,lw=2,ls="--",label="设定的参考角")
+ax.scatter([float(x["relative_height"]) for x in cs.values()],
+           [float(x["stem_leaf_angle_deg"]) for x in cs.values()],
+           color=jade,s=46,label="各叶测量值")
+for k,row in cs.items():
+    ax.annotate(f"叶 {k}",(float(row["relative_height"]),float(row["stem_leaf_angle_deg"])),
+                xytext={1:(-32,-10),3:(6,-12),5:(6,-12)}.get(k,(6,6)),textcoords="offset points",fontsize=10)
+ax.set(xlim=(-.02,1.09),ylim=(0,115),xlabel="叶基在茎秆上的相对高度",ylabel="茎叶角（度）")
+ax.legend(frameon=False,loc="upper right")
+save("targets")
