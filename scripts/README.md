@@ -4,6 +4,12 @@
 
 从仓库根目录运行以下命令。想先看一片叶，运行单株示例。想得到整株排名，使用同一批植株依次完成重建、表型提取、分类和评分。已有结果时，从需要更新的那一步开始即可。
 
+## 第一次看这些文件夹
+
+把一次处理的结果放在同一个目录里。按顺序打开，`models` 里是重建出来的叶片，`traits` 是尺子量出的读数，`classes` 是每片叶的类别，`index` 是分数和复核清单，`viewer` 用浏览器把它们放在一起看。
+
+只想知道这株玉米哪里值得再看一眼，可以先打开 `index/leaf_review.csv`，记下植株号和叶号，再去本地查看器找同一片叶。若要看为何出现“曲面选模分歧”，请对照[复核说明](../docs/08-运行与结果说明.md#怎样判断一片叶是否需要复核)。
+
 ## 选择入口
 
 | 现在手里有什么 | 从哪里开始 | 接下来检查什么 |
@@ -59,7 +65,7 @@ python scripts/visualize.py --run-dir outputs/run_a --export-viewer outputs/run_
 
 首次标定整批叶形先验时，程序在同一次运行里复用去噪后的点、候选中脉和局部坐标系。后续运行从 `.cache/maize_leaf/priors/` 读取先验参数。原始文件、标定实现或 NumPy、SciPy 版本发生变化后会重新标定。`--no-prior-cache` 关闭磁盘缓存，`--no-prior-calibration` 直接跳过标定。模型文件仍由本次命令生成。
 
-在 `models/model_manifest.json` 中，`prior_cache` 记录本轮是读取缓存（`hit`）、首次计算（`miss`）、关闭缓存（`disabled`）还是跳过标定（`skipped`）。`prepared_leaves` 是本轮标定阶段为后续拟合保留的几何记录数，`calibrated_from_intact_leaves` 是实际用于估计先验的完整叶片数。后者为 0 时沿用默认叶形参数。
+在 `models/model_manifest.json` 中，`prior_cache` 记录本轮是读取缓存（`hit`）、首次计算（`miss`）、关闭缓存（`disabled`）还是跳过标定（`skipped`）。`prepared_leaves` 是本轮标定阶段为后续拟合保留的几何记录数，`calibrated_from_intact_leaves` 是实际用于估计先验的完整叶片数。后者为 0 时沿用备用叶形参数。查看 `models/species_prior.json` 下的 `calibration`，其中 `stages` 记录筛选数量，`eligible_plants` 记录合格株数，`folds` 记录各留出株损失，`source` 和 `reason` 说明采用或回退的原因。跳过标定时仅记录来源和原因。
 
 ### 省略路径参数时
 
@@ -77,6 +83,7 @@ python scripts/visualize.py --run-dir outputs/run_a --export-viewer outputs/run_
 | 目的 | 参数与默认值 | 需要更新 |
 |---|---|---|
 | 改变建模网格密度 | `run.py --nu 90 --nv 25`，TPS 初始代表点上限 `--max-tps-points 700` | 从模型开始，重跑后续各步 |
+| 控制单叶面积和面元投影的相邻网格变化 | `extract_traits.py --area-tolerance 0.01`，取值大于 0 且小于 1，见[判据推导](../docs/07-参数与依据.md#面积算到哪一步可以停) | 表型、分类、评分和展示 |
 | 设置基部取样窗口 | `extract_traits.py --basal-span-frac 0.15`，输入比例，15% 写成 `0.15` | 表型、分类、评分和展示 |
 | 调整曲率计算区域 | `--margin-trim 0.05` 表示左右各裁去宽度的 5% | 至少重算表型。若要保留完整来源记录，同步更新下游结果 |
 | 调整光栅精度 | 五方向 `--zbuf-resolution 360`，46 方向 `--turtle-resolution 160` | 表型及受影响的下游结果 |

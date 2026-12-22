@@ -1,5 +1,6 @@
 """从同一批真实模型生成中文手册插图。用法见第 08 章。"""
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
@@ -24,6 +25,7 @@ from maize_leaf.ideotype import ideal_envelope_radius, ideal_leaf_targets_at_hei
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("run", type=Path)
+parser.add_argument("--models-root", type=Path, help="复用已有重建模型时指定模型目录")
 parser.add_argument("--qa", type=Path, help="审查脚本所在目录，可选")
 parser.add_argument("--font", default="Microsoft YaHei")
 args = parser.parse_args()
@@ -41,10 +43,11 @@ mpl.rcParams.update({"font.family": "sans-serif", "font.sans-serif": [args.font,
     "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#94A7AB",
     "axes.unicode_minus": False, "pdf.fonttype": 42, "xtick.color": ink, "ytick.color": ink})
 pid = "1-1-2"
-verify_viewer_inputs(run/"models", run/"classes/leaf_classifications.csv", run/"index")
+models_root = args.models_root or run/"models"
+verify_viewer_inputs(models_root, run/"classes/leaf_classifications.csv", run/"index")
 traits_metadata(run/"traits/leaf_traits.csv")
 plant = load_pair(*next(p for p in discover(ROOT/"dataset") if p[0] == pid))
-folder = run/"models"/f"plant_{pid}"
+folder = models_root/f"plant_{pid}"
 stem = load_stem_spline(folder/"stem_centerline.json")
 classes = read_csv(run/"classes/leaf_classifications.csv")
 scores = read_csv(run/"index/plant_ideotype_index.csv")
@@ -151,10 +154,15 @@ profile = extract_width_profile(stations, lateral, length)
 edges = np.linspace(0, length, 33)
 assert np.allclose(profile["s"], (edges[1:] + edges[:-1]) / 2)
 assert np.allclose(profile["s"], model.width_s[1:-1])
+record = json.loads((folder/"leaves/leaf_01_traits.json").read_text(encoding="utf8"))
+for key in ("s", "w_obs", "q_low", "q_high"):
+    np.testing.assert_allclose(profile[key], record["width_profile"][key], atol=1e-7)
+assert record["fitted_points"] == len(clean)
+assert cs[1]["pose_class"] == "expanded"
 cuts = [(2, "A", blue), (9, "B", jade), (29, "C", rust)]
 
 def strip(i):
-    mask = (stations >= edges[i]) & (stations <= edges[i+1])
+    mask = (stations >= edges[i]) & (stations < edges[i+1] if i+2 < len(edges) else stations <= edges[i+1])
     assert mask.sum() == profile["counts"][i]
     return mask
 
@@ -172,7 +180,7 @@ for i, letter, color in cuts:
     label_offset = (33, 49) if letter == "C" else (0, 24)
     ax.annotate(f"{letter}   第 {i+1} 段", xy=xy, xytext=label_offset, textcoords="offset points",
                 ha="center", color=color, weight="bold", arrowprops=dict(arrowstyle="-", color=color))
-note("深色点为叶基，橙线为参考中脉。彩色点是下图要放大的三个窄带。")
+note("深色点为叶基，橙线为给叶片分段的参考线。下一张图把三处彩色窄带横过来看。")
 save("midrib")
 
 fig, axes = page(11, 3.4, 3)
@@ -188,24 +196,24 @@ for ax, (i, letter, color) in zip(axes, cuts):
     ax.set_title(f"{letter}   第 {i+1} 段   /   {selected.sum()} 个点", color=color, fontsize=13)
     ax.scatter(lateral[selected], height[selected], s=13, color=color, alpha=.55, lw=0)
     ax.plot(cut @ b[0], cut @ n[0], color=ink, lw=1.8)
-    left, right = -profile["w_left"][i], profile["w_right"][i]
+    left, right = profile["q_low"][i], profile["q_high"][i]
     ax.annotate("", xy=(left, -.025), xytext=(right, -.025),
                 arrowprops=dict(arrowstyle="|-|", color=color, lw=1.6, shrinkA=0, shrinkB=0))
     ax.text((left+right)/2, -.047, f"宽 {right-left:.4f}", color=color, ha="center")
-note("三图比例相同。彩点表示窄带内的扫描点，深色线表示最后拟合的截面，标尺表示分位数估出的宽度。")
+note("三图比例相同。彩点表示窄带内的扫描点，深色线表示最后拟合的截面，标尺表示按左右边界估出的宽度。")
 save("sections")
 
 fig, (ax,) = page(10, 4.7)
 fig.subplots_adjust(left=.12, right=.96, top=.80, bottom=.20)
 fig.text(.06, .91, "沿中脉走，叶宽怎样变化？", fontsize=16, weight="bold")
 grid = np.linspace(0, model.length, 90)
-ax.scatter(100*profile["s"]/length, profile["w_obs"], s=26, color=ink, label="分段估计", zorder=3)
-ax.plot(100*grid/length, model.blade.width(grid), color=gold, lw=2.2, ls="--", label="叶形公式")
+ax.scatter(100*profile["s"]/length, profile["w_obs"], s=26, color=ink, label="各段扫描宽度", zorder=3)
+ax.plot(100*grid/length, model.blade.width(grid), color=gold, lw=2.2, ls="--", label="平滑的叶形曲线")
 ax.plot(100*grid/length, model.width(grid), color=jade, lw=2, label="最终模型")
 for i, letter, color in cuts:
     x, y = 100*profile["s"][i]/length, profile["w_obs"][i]
     ax.scatter(x, y, s=70, color=color, edgecolor="white", zorder=4)
-    ax.annotate(letter, (x, y), xytext=(0, 12 if letter == "B" else -20), textcoords="offset points",
+    ax.annotate(letter, (x, y), xytext={"A": (0, -20), "B": (0, 12), "C": (-12, -29)}[letter], textcoords="offset points",
                 ha="center", color=color, weight="bold")
 ax.set(xlim=(0, 100), ylim=(0, .18), yticks=[0, .04, .08, .12, .16],
        xlabel="从叶基到观测末端的相对位置（%）", ylabel="叶宽（扫描单位）")
@@ -233,7 +241,7 @@ ax.plot(.52*np.sin(t),.52*np.cos(t),color=blue,lw=2)
 ax.text(-.06,1.0,"局部茎秆方向",ha="right")
 ax.text(np.sin(angle)+.04,np.cos(angle),"叶基方向",color=gold)
 ax.text(.71,.44,f"{np.degrees(angle):.2f}°",color=blue,fontsize=16,ha="center")
-note("取观测长度参数的前 15%，横向取中间 80%。右图在两个方向所在的平面内绘制。")
+note("沿叶片取靠茎的前 15%，横向取中间 80%。右图把两支箭头转到正面，方便读角度。")
 save("angle")
 
 def chart(title, h=4.4):
@@ -256,7 +264,7 @@ fig.subplots_adjust(right=.73)
 ax.legend(frameon=False,loc="upper left",bbox_to_anchor=(1,1))
 save("canopy")
 
-fig,ax=chart(f"叶号 1 的茎叶角很小，为什么仍归为舒展型？",5.2)
+fig,ax=chart(f"1 号叶从茎旁斜向上长，为什么分到舒展组？",5.2)
 for (c,col),lab,marker in zip(colors.items(),["紧缩","舒展","下垂"],["^","o","s"]):
     rows=[x for x in classes if x["pose_class"]==c]
     ax.scatter([float(x["stem_leaf_angle_deg"]) for x in rows],
@@ -271,7 +279,7 @@ fig.subplots_adjust(right=.79)
 note("黑圈标出示例叶。虚线是紧缩候选的面积上限，图中仅展示五个分类特征中的两个。")
 save("pose")
 
-fig,ax=chart(f"植株 {pid}   /   哪一项拉低了综合分？",4.9)
+fig,ax=chart(f"植株 {pid}   /   哪一项离目标最远？",4.9)
 labels=["冠层轮廓","几何受光","叶姿组成","株型指数","叶形指数","综合指数"]
 vals=[100*float(ps[k]) for k in ["s_envelope","s_light","s_composition"]]
 vals.extend(float(ps[k]) for k in ["arch_index_ia","leaf_index_il","composite_index_i"])
@@ -298,10 +306,10 @@ ax.set_ylabel("占比（%）")
 ax.xaxis.grid(False)
 ax.legend(frameon=False,ncol=2,loc="lower center",bbox_to_anchor=(.5,.97))
 fig.subplots_adjust(top=.75)
-note("虚线为两项各自的复核阈值（5%）。清单还包括分类标记，可能比图中超线的叶片更多。")
+note("虚线为两项各自的复核阈值（5%）。叶宽、选模和分类另有检查，见复核清单。")
 save("review")
 
-fig,ax=chart("同一个茎叶角，长在不同高度时，参考角也会变",4.8)
+fig,ax=chart("叶片长得越靠上，项目设定的参考角越小",4.8)
 ax.grid(False)
 heights=np.linspace(0,1,101)
 ax.plot(heights,[ideal_leaf_targets_at_height(h)["theta_target_deg"] for h in heights],
