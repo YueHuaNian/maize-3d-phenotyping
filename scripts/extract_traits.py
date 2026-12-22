@@ -33,6 +33,7 @@ import numpy as np
 from maize_leaf.batch import hash_files, model_signature, stage_path
 from maize_leaf.io import sha256_file, write_csv, write_json
 from maize_leaf.traits import (
+    AREA_MAX_REFINEMENTS, AREA_TOLERANCE, TRAIT_GRID,
     LIGHT_DIRECTIONS,
     attach_quality_weights,
     extract_plant_phenotypes,
@@ -47,6 +48,8 @@ def main():
     parser.add_argument("--models-root", type=Path, help="阶段 1 重建模型根目录")
     parser.add_argument("--output", type=Path, help="表型 CSV 与元数据输出目录")
     parser.add_argument("--no-entropy", action="store_true", help="关闭俯仰角与法向信息熵计算")
+    parser.add_argument("--area-tolerance", type=float, default=AREA_TOLERANCE,
+                        help="相邻网格的面积与面元投影合计变化限值，按细网格面积归一（默认 0.01）")
     parser.add_argument("--margin-trim", type=float, default=0.05, help="曲率积分时单侧剔除的横向边缘比例")
     parser.add_argument("--basal-span-frac", type=float, default=0.15, help="计算茎叶角的叶基纵向跨度占观测长度的比例（默认 0.15）")
     parser.add_argument("--zbuf-resolution", type=int, default=360, help="五方向光遮挡 Z-buffer 光栅化主轴分辨率")
@@ -56,6 +59,8 @@ def main():
     args = parser.parse_args()
     args.models_root = stage_path(args.run_dir, args.models_root, "models", ROOT / "outputs/maize_v2")
     args.output = stage_path(args.run_dir, args.output, "traits", ROOT / "outputs/phenotypes_v2")
+    if not 0.0 < args.area_tolerance < 1.0:
+        parser.error("--area-tolerance must be in (0, 1)")
     if not 0.0 < args.basal_span_frac <= 1.0:
         parser.error("--basal-span-frac must be in (0, 1]")
     if not 0.0 <= args.margin_trim < 0.5:
@@ -80,6 +85,7 @@ def main():
         leaves, plant_rec, env_rows = extract_plant_phenotypes(
             pdir,
             include_entropy=include_entropy,
+            area_tolerance=args.area_tolerance,
             margin_trim_frac=args.margin_trim,
             basal_span_frac=args.basal_span_frac,
             zbuf_resolution=args.zbuf_resolution,
@@ -92,6 +98,7 @@ def main():
         all_envelopes.extend(env_rows)
         print(
             f"  {plant_rec['plant_id']:8s} | leaves={plant_rec['leaf_count']:2d} "
+            f"| area_review={plant_rec['area_review_leaf_count']} "
             f"| H={plant_rec['plant_height']:.3f} | A_tot={plant_rec['total_leaf_area']:.4f} "
             f"| A_union={plant_rec['canopy_union_area']:.4f} | overlap={plant_rec['canopy_overlap_index']:.2f} "
             f"| theta={plant_rec['mean_stem_leaf_angle_deg']:.1f}deg [{time.time() - t_p:.1f}s]",
@@ -126,8 +133,14 @@ def main():
         "output_sha256": hash_files(args.output, ("leaf_traits.csv", "plant_traits.csv", "plant_envelopes.csv")),
         "n_plants": len(all_plants),
         "n_leaves": len(all_leaves),
+        "area_review_leaf_count": sum(p["area_review_leaf_count"] for p in all_plants),
         "distance_units": "input coordinate units (dimensionless ratios/angles/K_mid/Willmore/entropy are scale-invariant)",
         "parameters": {
+            "area_method": "dyadic_triangle_parent_cell_l1_v1",
+            "area_initial_grid": list(TRAIT_GRID),
+            "area_tolerance": args.area_tolerance,
+            "area_max_refinements": AREA_MAX_REFINEMENTS,
+            "area_stop_rule": "sum_cells(abs(dA) + abs(dP_horizontal)) / A_fine <= area_tolerance",
             "include_entropy": include_entropy,
             "margin_trim_frac": args.margin_trim,
             "basal_span_frac": args.basal_span_frac,

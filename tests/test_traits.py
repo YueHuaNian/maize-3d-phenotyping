@@ -13,10 +13,12 @@ from maize_leaf.entropy import (
     surface_pitch_entropy_from_grid,
 )
 from maize_leaf.geometry import fit_pspline_gcv
+from maize_leaf.surface import leaf_mesh_grid
 from maize_leaf.traits import (
     _basal_surface_tangent_from_grid,
     _fundamental_forms_from_grid,
     _smooth_arc_centerline,
+    adaptive_leaf_area,
     build_turtle_sky_46,
     compute_canopy_radial_envelope,
     compute_turtle_sky_46_exposure,
@@ -26,6 +28,69 @@ from maize_leaf.traits import (
     rasterize_directional_exposure,
     stem_tangent_at_point,
 )
+
+
+class AdaptiveAreaTests(unittest.TestCase):
+    def measure(self, evaluate, *, closed=False, nu=3, nv=3, **settings):
+        model = Mock(length=1., open_tip=not closed, evaluate=evaluate)
+        sv, _ = leaf_mesh_grid(model.length, nu, nv, close_tip=closed)
+        return adaptive_leaf_area(model, evaluate(sv), nu, nv, **settings)
+
+    def test_plane_projection_and_closed_fan(self):
+        # 平面 z=3x/4 的面积伸长率 5/4。闭尖三角形的底宽 2、高 1。
+        for closed in (False, True):
+            for scale in (.01, 1., 100.):
+                def surface(sv):
+                    s, v = sv.T
+                    return scale * np.column_stack((s, v*(1-s) if closed else v, .75*s))
+
+                result = self.measure(surface, closed=closed)
+                base = scale**2 * (1 if closed else 2)
+                self.assertAlmostEqual(result["surface_area"]/base, 1.25)
+                self.assertAlmostEqual(result["projected_area_element"]/base, 1.)
+                self.assertEqual(result["area_refinements"], 1)
+                self.assertFalse(result["area_review_required"])
+
+    def test_cylinder_chords_and_budget_exhaustion(self):
+        # 单位半径四分之一圆柱，轴长 2。n 段弦面积 4n sin(π/4n)，极限 π。
+        def surface(sv):
+            theta, v = sv[:, 0]*np.pi/2, sv[:, 1]
+            return np.column_stack((np.sin(theta), v, np.cos(theta)))
+
+        first = self.measure(surface, max_refinements=1, tolerance=.001)
+        self.assertTrue(first["area_review_required"])
+        self.assertAlmostEqual(first["surface_area"], 16*np.sin(np.pi/16))
+        final = self.measure(surface, max_refinements=5, tolerance=.001)
+        self.assertFalse(final["area_review_required"])
+        self.assertGreater(final["area_refinements"], 1)
+        n = final["area_grid_nu"] - 1
+        self.assertEqual(n, 2 * 2**final["area_refinements"])
+        self.assertAlmostEqual(final["surface_area"], 4*n*np.sin(np.pi/(4*n)))
+        self.assertLess(abs(final["surface_area"]/np.pi - 1), .001)
+        self.assertAlmostEqual(final["projected_area_element"], 2.)
+
+    def test_opposite_local_changes_cannot_cancel(self):
+        # 两半段分别变宽和变窄，总面积与总投影仍为 2。
+        def surface(sv):
+            s, v = sv.T
+            return np.column_stack((s, v*(1+.5*np.sin(2*np.pi*s)), 0*s))
+
+        result = self.measure(surface, max_refinements=1)
+        self.assertAlmostEqual(result["surface_area"], 2.)
+        self.assertAlmostEqual(result["area_change_fraction"], .25)
+        self.assertAlmostEqual(result["projection_change_per_area"], .25)
+        self.assertTrue(result["area_review_required"])
+
+    def test_zero_projection_and_invalid_inputs(self):
+        def vertical(sv):
+            return np.column_stack((sv[:, 0], 0*sv[:, 0], sv[:, 1]))
+
+        self.assertEqual(self.measure(vertical)["projected_area_element"], 0.)
+        for settings in (dict(tolerance=0), dict(tolerance=np.nan), dict(max_refinements=0)):
+            with self.assertRaises(ValueError):
+                self.measure(vertical, **settings)
+        with self.assertRaises(ValueError):
+            self.measure(lambda sv: np.zeros((len(sv), 3)))
 
 
 class StageDMathTraitsTests(unittest.TestCase):

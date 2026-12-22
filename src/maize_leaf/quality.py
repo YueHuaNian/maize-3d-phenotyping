@@ -85,20 +85,89 @@ def mesh_diagnostics(model, nu=90, nv=25, *, grid=None):
     return result
 
 
-def scan_fit_diagnostics(model, points, nu=220, nv=61):
-    """计算扫描点到密集曲面采样点的最近距离，近似评估贴合误差。"""
-    sv, _ = model.mesh_grid(nu, nv)
-    distances = cKDTree(model.evaluate(sv)).query(points)[0]
+def _dot(a, b):
+    return np.einsum("ij,ij->i", a, b)
+
+
+def _triangle_d2(points, triangles):
+    """逐对计算点到闭三角形的距离平方。退化三角形按边处理。"""
+    a, b, c = triangles.transpose(1, 0, 2)
+    normal = np.cross(b - a, c - a)
+    norm2 = _dot(normal, normal)
+    inside = norm2 > 0.
+    d2 = np.full(len(points), np.inf)
+    for start, end in ((a, b), (b, c), (c, a)):
+        edge, rel = end - start, points - start
+        inside &= _dot(np.cross(edge, rel), normal) >= 0.
+        size = _dot(edge, edge)
+        t = np.divide(_dot(rel, edge), size, out=np.zeros_like(size), where=size > 0.)
+        residual = rel - np.clip(t, 0., 1.)[:, None] * edge
+        d2 = np.minimum(d2, _dot(residual, residual))
+    height = _dot(points - a, normal)
+    d2[inside] = height[inside] ** 2 / norm2[inside]
+    return d2
+
+
+def point_mesh_distances(points, vertices, faces):
+    """最近顶点给出上界 U。仅当距面心不超过 U + 面元半径时才可能改善。"""
+    if not len(faces):
+        raise ValueError("A distance surface needs at least one triangle")
+    points = np.asarray(points, dtype=float)
+    triangles = np.asarray(vertices, dtype=float)[faces]
+    centers = triangles.mean(axis=1)
+    radii = np.linalg.norm(triangles - centers[:, None], axis=2).max(axis=1)
+    upper = cKDTree(vertices[np.unique(faces)]).query(points)[0]
+    best = upper ** 2
+    # 分组避免少数拉长的三角面扩大整棵树的检索半径。
+    groups = np.frexp(radii)[1]
+    for group in np.unique(groups):
+        ids = np.flatnonzero(groups == group)
+        tree = cKDTree(centers[ids])
+        limit = radii[ids].max()
+        for first in range(0, len(points), 512):
+            block = slice(first, first + 512)
+            neighbors = tree.query_ball_point(points[block], np.sqrt(best[block]) + limit,
+                                               return_sorted=False)
+            counts = np.fromiter(map(len, neighbors), dtype=int)
+            if not counts.sum():
+                continue
+            i = first + np.repeat(np.arange(len(counts)), counts)
+            j = ids[np.concatenate(neighbors).astype(np.intp)]
+            # 球筛选后再用包围盒距离下界减少面内投影次数。
+            tri = triangles[j]
+            excess = np.maximum(0., np.maximum(tri.min(axis=1) - points[i], points[i] - tri.max(axis=1)))
+            keep = _dot(excess, excess) < best[i]
+            i = i[keep]
+            np.minimum.at(best, i, _triangle_d2(points[i], tri[keep]))
+    return np.sqrt(best)
+
+
+def scan_fit_diagnostics(model, points, nu=179, nv=49, *, grid=None):
+    """计算扫描点到三角网格的距离。连续样条仍有离散化误差。"""
+    _, faces, vertices = _sample_mesh(model, nu, nv) if grid is None else grid
+    distances = point_mesh_distances(points, vertices, faces)
     spacing = float(np.median(cKDTree(points).query(points, k=2)[0][:, 1]))
     width = float(np.max(model.width(np.linspace(0.0, model.length, 500))))
     # 工程告警采用扫描自身长度单位；此阈值并非
     # 统计置信区间，也不能证明缺失区域恢复准确。
     threshold = max(6.0 * spacing, 0.15 * width)
     p95 = float(np.quantile(distances, 0.95))
-    return {"median": float(np.median(distances)), "p95": p95,
+    return {"distance_method": "point_triangle", "median": float(np.median(distances)), "p95": p95,
             "rmse": float(np.sqrt(np.mean(distances ** 2))), "spacing": spacing,
             "coverage_3_spacing": float(np.mean(distances <= 3.0 * spacing)),
             "p95_alert_threshold": threshold, "passed": bool(p95 <= threshold), "nu": nu, "nv": nv}
+
+
+def distance_checks(model, points):
+    """正反向损失都用同一细网格，独立于展示网格和拓扑检查。"""
+    grid = _sample_mesh(model, 179, 49)
+    return (scan_fit_diagnostics(model, points, grid=grid),
+            surface_support_diagnostics(model, points, 179, 49, grid=grid))
+
+
+def distance_loss(fit, support):
+    """保留原有长度量纲的损失偏好，不解释成概率。"""
+    return float(fit["p95"] + .5 * fit["median"] + support["mean"])
 
 
 def assemble_audit(orientation, mesh, fit, support):
@@ -113,6 +182,5 @@ def audit_model(model, retained_points):
     return assemble_audit(
         surface_orientation_diagnostics(model, 241, 61),
         mesh_diagnostics(model, grid=grid),
-        scan_fit_diagnostics(model, retained_points),
-        surface_support_diagnostics(model, retained_points, grid=grid),
+        *distance_checks(model, retained_points),
     )

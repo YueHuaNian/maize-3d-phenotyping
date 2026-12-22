@@ -24,19 +24,19 @@ def _load_plant(name, txt, csv_path):
     return plant
 
 
-def calibrate_dataset_prior(pairs, *, prepared=None, selected_plant=None, selected_leaf=None):
-    """从数据集完整叶尖样本标定共享叶形先验。
-
-    Calibrate Dornbusch (2011) shape prior from intact-tip leaves in the dataset."""
-    intact_blades = []
-    base_prior = MaizeShapePrior()
+def calibrate_dataset_prior(pairs, *, prepared=None, selected_plant=None, selected_leaf=None, audit=None):
+    """按株收集候选。原始点数、支撑覆盖和末端收窄条件只在此筛选一次。"""
+    intact_blades = {}
+    stages = dict(total=0, point_screen=0, bilateral_complete=0, terminal_screen=0)
     for name, txt, csv_path in pairs:
         plant = _load_plant(name, txt, csv_path)
         stem, _ = fit_stem_centerline(plant.xyz[plant.labels == 0])
         for lid in sorted(int(x) for x in set(plant.labels) if x > 0):
             pts = plant.xyz[plant.labels == lid]
+            stages["total"] += 1
             if len(pts) < 800:
                 continue
+            stages["point_screen"] += 1
             nrm = plant.normals[plant.labels == lid] if plant.normals is not None else None
             cache = {}
             seed = ModelConfig.seed
@@ -50,17 +50,28 @@ def calibrate_dataset_prior(pairs, *, prepared=None, selected_plant=None, select
             _, b_p, _ = frame.evaluate(s_proj)
             lat = np.sum((pts - midrib(s_proj)) * b_p, axis=1)
             prof = extract_width_profile(s_proj, lat, l_obs)
+            if len(prof["s"]) != len(prof["bin_counts"]) or np.any(prof["one_sided"]):
+                continue
+            stages["bilateral_complete"] += 1
             w_max = float(np.quantile(prof["w_obs"], 0.95))
-            tip_ratio = float(np.median(prof["w_obs"][-2:]) / max(w_max, 1e-9))
-            if tip_ratio < 0.22:
-                blade = fit_dornbusch_blade(prof["s"], prof["w_obs"], l_obs, prior=base_prior, allow_tip_completion=False)
-                intact_blades.append(blade)
-    valid = [b for b in intact_blades if 0.20 < b.xm < 0.55 and 1.2 < b.c1 < 3.2 and 0.65 <= b.form_factor <= 0.82]
-    return calibrate_prior_from_leaves(valid), (len(valid) if len(valid) >= 3 else 0)
+            if w_max <= 0 or np.median(prof["w_obs"][-2:]) / w_max >= .22:
+                continue
+            stages["terminal_screen"] += 1
+            blade = fit_dornbusch_blade(prof["s"], prof["w_obs"], l_obs,
+                                        allow_tip_completion=False, regularize=False)
+            info = blade.fit_info
+            if info["success"] and not info["bounds"] and info["data_rank"] == 5:
+                intact_blades.setdefault(name, []).append(blade)
+    prior, report = calibrate_prior_from_leaves(intact_blades)
+    report["stages"] = stages
+    if audit is not None:
+        audit.update(report)
+    return prior, (report["eligible_leaves"] if report["source"] != "fallback" else 0)
 
 
-def _dataset_prior(pairs, input_hash, cache_dir, prepared, plant_name, leaf_id):
+def _dataset_prior(pairs, input_hash, cache_dir, prepared, plant_name, leaf_id, audit=None):
     """缓存共享先验参数。点或实现变化时重算，绝不反序列化可执行对象。"""
+    report = {} if audit is None else audit
     path = None
     if cache_dir is not None:
         source = hash_files(Path(__file__).parent, (
@@ -69,16 +80,18 @@ def _dataset_prior(pairs, input_hash, cache_dir, prepared, plant_name, leaf_id):
         path = Path(cache_dir) / f"{key}.json"
         try:
             saved = read_report(path)
-            if saved and saved["checksum"] == digest([key, saved["prior"], saved["count"]]):
+            if saved and saved["checksum"] == digest([key, saved["prior"], saved["count"], saved["audit"]]):
+                report.update(saved["audit"])
                 return MaizeShapePrior(**saved["prior"]), saved["count"], "hit"
         except (KeyError, ValueError, TypeError):
             pass  # 损坏或不完整的条目按未命中处理。
     prior, count = calibrate_dataset_prior(pairs, prepared=prepared, selected_plant=plant_name,
-                                           selected_leaf=leaf_id)
+                                           selected_leaf=leaf_id, audit=report)
     if path is None:
         return prior, count, "disabled"
     path.parent.mkdir(parents=True, exist_ok=True)
-    record = {"prior": asdict(prior), "count": count, "checksum": digest([key, asdict(prior), count])}
+    record = {"prior": asdict(prior), "count": count, "audit": report,
+              "checksum": digest([key, asdict(prior), count, report])}
     with NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
         json.dump(record, tmp)
     Path(tmp.name).replace(path)
@@ -153,10 +166,12 @@ def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_p
                     expected.add(out / f"plant_{name}/leaves/leaf_{lid:02d}_model.npz")
         if set(out.glob("plant_*/leaves/*_model.npz")) - expected:
             raise ValueError("Output contains other leaves. Choose a new output directory.")
+    prior_audit = {}
     if use_prior:
         prior, n_cal, cache_status = _dataset_prior(all_pairs, input_hash, prior_cache_dir, prepared,
-                                                    plant_name, leaf_id)
+                                                    plant_name, leaf_id, audit=prior_audit)
     else:
+        prior_audit.update(source="fallback", reason="disabled" if not calibrate_prior else "single_plant")
         prior, n_cal, cache_status = MaizeShapePrior(), 0, "skipped"
     manifest = dict(state="running", inputs_sha256=input_hash, config=asdict(cfg),
                     plant=plant_name, leaf=leaf_id, prior_cache=cache_status,
@@ -173,7 +188,7 @@ def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_p
             out.mkdir(parents=True, exist_ok=True)
             write_json(out / "model_manifest.json", manifest)
             ensure_plotly_js(out)
-            write_json(out / "species_prior.json", {"calibrated_from_intact_leaves": n_cal, **prior.__dict__})
+            write_json(out / "species_prior.json", {"calibrated_from_intact_leaves": n_cal, **asdict(prior), "calibration": prior_audit})
         folder = out / f"plant_{name}"
         folder.mkdir(parents=True, exist_ok=True)
 
@@ -200,8 +215,10 @@ def run(input_root, output, plant_name=None, leaf_id=None, cfg=None, calibrate_p
         "form_factor_alpha", "surface_area", "observed", "interpolated", "extrapolated",
         "completion_ratio", "base_inclination_deg", "fit_rmse", "tps_gcv_lambda", "tps_edf",
         "parameter_observed_length", "parameter_completed_length", "geometry_method",
+        "selection_loss", "selection_runner", "selection_margin", "selection_review_required",
         "orientation_reversed_fraction", "scan_distance_median", "scan_distance_p95", "quality_passed",
         "surface_support_mean", "tps_training_points", "tip_completion_status",
+        "width_one_sided_count", "width_review_required", "width_fit_success", "width_fit_bounds",
         "support_far_area_fraction", "support_review_required", "midrib_gap_fraction", "midrib_review_required",
     ]
     rows = ({**{k: t.get(k) for k in fields}, **t["area_fractions"]} for t in all_traits)

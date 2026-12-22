@@ -171,7 +171,7 @@ def class_records(rows, primary, lda, method):
                      "quality_weight", "coverage_observed", "coverage_extrapolated", "tip_gain", "droop_ratio"]:
             record[name] = float(row[name])
         for name in ("support_far_area_fraction", "support_review_required",
-                     "midrib_gap_fraction", "midrib_review_required"):
+                     "midrib_gap_fraction", "midrib_review_required", "area_review_required", "width_review_required", "selection_review_required"):
             record[name] = row.get(name)
         record.update(
             cluster_kmeans=CLASS_NAMES[lbl], cluster_kmeans_id=lbl,

@@ -17,6 +17,8 @@ from .geometry import (
     MovingFrame,
     build_normal_aligned_frame,
     clean_leaf_points,
+    geometric_median,
+    horizontal_basis,
     extract_midrib,
     fit_pspline_gcv,
     midrib_candidates,
@@ -425,9 +427,29 @@ def prepare_geometry(points, stem, normals, cache, seed, *, axis_only=False):
     """预处理当前叶片。先验标定和曲面拟合可共用同一观测集的结果。"""
     if "clean" not in cache:
         cache["clean"] = clean_leaf_points(points, normals)
-    p, nrm = cache["clean"]
+    if "local" not in cache:
+        scan, normal = cache["clean"]
+        origin = scan.mean(axis=0)
+        direction = origin - stem.mean(axis=0) if stem is not None else np.zeros(3)
+        basis = horizontal_basis(direction, scan)
+        # 只在拟合副本上消除坐标旋转的浮点尾差，约保留 32 位相对精度。
+        extent = np.max(np.linalg.norm(scan - origin, axis=1))
+        quantum = np.ldexp(1., int(np.frexp(extent)[1]) - 32)
+        def local(x):
+            return np.rint(((x - origin) @ basis) / quantum) * quantum
+        xyz = local(scan)
+        order = np.lexsort(xyz.T[::-1])
+        n = None if normal is None else np.round(normal[order] @ basis, 10)
+        cache["local"] = xyz[order], n
+        cache["world"] = origin, basis, order
+        cache["stem"] = None if stem is None else local(stem)
+    p, nrm = cache["local"]
     if not axis_only and ("initial", seed) not in cache:
-        curves, target = midrib_candidates(p, stem, seed=seed)
+        info = cache["iterations", seed] = {}
+        curves, target = midrib_candidates(p, cache["stem"], seed=seed, diagnostics=info)
+        if target is not None:
+            origin, basis, _ = cache["world"]
+            target = origin + target @ basis.T
         cache.update({(name, seed): values for name, values in curves.items()})
         cache["distal", seed] = target
     return p, nrm
@@ -436,10 +458,33 @@ def prepare_geometry(points, stem, normals, cache, seed, *, axis_only=False):
 def geometry_frame(cache, geometry_key):
     key = ("frame", geometry_key)
     if key not in cache:
-        points, normals = cache["clean"]
+        points, normals = cache["local"]
         curve, length, s_proj, _, _ = cache[geometry_key]
         cache[key] = build_normal_aligned_frame(curve, length, points, s_proj, normals=normals)
     return cache[key]
+
+
+def _select_geometry(candidates):
+    """比较同一远端优先级下的合格曲面。两级网格给出经验分歧，不是置信限。"""
+    supported = [r for r in candidates if r["traits"].get("midrib_supported", True)]
+    pool = sorted(supported or candidates, key=lambda r: r["traits"]["selection_loss"])
+    best = pool[0]
+    winner = best["traits"]
+    runner = pool[1]["traits"] if len(pool) > 1 else None
+    # 若两级损失的变动足以覆盖分差，则保留竞争者供复核。
+    drift = abs(winner["selection_loss"] - winner["coarse_loss"])
+    rivals = []
+    for item in pool[1:]:
+        t = item["traits"]
+        gap = t["selection_loss"] - winner["selection_loss"]
+        if gap <= drift + abs(t["selection_loss"] - t["coarse_loss"]):
+            rivals.append(t["geometry_method"])
+    winner.update(selection_runner=runner["geometry_method"] if runner else None,
+                  selection_margin=runner["selection_loss"] - winner["selection_loss"] if runner else None,
+                  selection_rivals=rivals,
+                  selection_review_required=bool(rivals or not winner["coarse_fit_passed"]
+                                                 or not supported))
+    return best
 
 
 def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
@@ -456,9 +501,11 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     p, nrm = prepare_geometry(points, stem, normals, cache, cfg.seed,
                               axis_only=_stable_geometry or _geometry_mode == "axis")
     if _geometry_mode is None and not _stable_geometry:
-        from .quality import assemble_audit, mesh_diagnostics, scan_fit_diagnostics, surface_support_diagnostics
+        from .quality import (assemble_audit, distance_checks, distance_loss, mesh_diagnostics,
+                              scan_fit_diagnostics, surface_support_diagnostics)
         # 在同一组保留扫描点上比较规则曲面；仅重试
         # 一条过度平滑中脉可能消除折叠却恶化贴合。
+        p = cache["clean"][0]
         candidates = []
         rejected = []
         candidate_modes = ("initial", "smoothed", "axis", "linear")
@@ -481,8 +528,17 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
             grid = None
             if (cfg.nu, cfg.nv) == (90, 25):
                 grid = candidate["sv"], candidate["faces"], candidate["vertices"]
-            fit = scan_fit_diagnostics(candidate["model"], p)
-            support = surface_support_diagnostics(candidate["model"], p, grid=grid)
+            model = candidate["model"]
+            fit, support = distance_checks(model, p)
+            mesh = mesh_diagnostics(model, grid=grid)
+            audit = assemble_audit(candidate.pop("orientation"), mesh, fit, support)
+            candidate["quality"] = audit
+            coarse_fit = scan_fit_diagnostics(model, p, 90, 25, grid=grid)
+            coarse_support = surface_support_diagnostics(model, p, grid=grid)
+            candidate["traits"].update(selection_loss=distance_loss(fit, support),
+                                       coarse_loss=distance_loss(coarse_fit, coarse_support),
+                                       coarse_fit_passed=coarse_fit["passed"],
+                                       quality_passed=audit["passed"])
             candidate["traits"].update(scan_distance_median=fit["median"], scan_distance_p95=fit["p95"],
                                        surface_support_mean=support["mean"],
                                        midrib_gap_fraction=support["midrib_gap_fraction"])
@@ -496,29 +552,21 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
                     distance <= support["midrib_distance_threshold"]
                     and support["midrib_gap_fraction"] <= MIDRIB_GAP_LIMIT
                 )
-            candidate["audit_inputs"] = fit, support, grid
             candidates.append(candidate)
         valid = [r for r in candidates if r["traits"]["orientation_reversed_fraction"] == 0.0]
         if not valid:
             raise ValueError(f"Leaf {leaf_id}: no candidate passed the local orientation check")
-        ordered = sorted(valid, key=lambda r: (
-            not r["traits"].get("midrib_supported", True),
-            r["traits"]["scan_distance_p95"] + 0.5 * r["traits"]["scan_distance_median"]
-            + r["traits"]["surface_support_mean"],
-        ))
-        best = ordered[0]
-        for candidate in ordered:
-            fit, support, grid = candidate.pop("audit_inputs")
-            mesh = mesh_diagnostics(candidate["model"], grid=grid)
-            candidate["quality"] = assemble_audit(candidate.pop("orientation"), mesh, fit, support)
-            if candidate["quality"]["passed"]:
-                best = candidate
-                break
-            rejected.append({"geometry_method": candidate["traits"]["geometry_method"],
-                             "quality": candidate["quality"]})
+        for item in valid:
+            if not item["quality"]["passed"]:
+                rejected.append({"geometry_method": item["traits"]["geometry_method"],
+                                 "quality": item["quality"]})
+        pool = [r for r in valid if r["quality"]["passed"]]
+        # 全部失败时保留原细化重试路径。最终仍必须通过所有检查。
+        best = _select_geometry(pool or valid)
         best["traits"]["candidate_quality_rejections"] = rejected
         fields = ("geometry_method", "orientation_reversed_fraction", "scan_distance_median",
-                  "scan_distance_p95", "surface_support_mean", "midrib_gap_fraction")
+                  "scan_distance_p95", "surface_support_mean", "midrib_gap_fraction", "max_width",
+                  "quality_passed", "selection_loss", "coarse_loss", "coarse_fit_passed")
         if target is not None:
             best["traits"]["distal_reference_xyz"] = target.tolist()
             fields += ("distal_distance", "midrib_supported")
@@ -555,6 +603,7 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
             raise ValueError(f"Leaf {leaf_id}: selected surface failed the quality checks: {best['quality']}")
         return best
 
+    stem = cache["stem"]
     mode = _geometry_mode or "axis"
     rng = np.random.default_rng(cfg.seed)
 
@@ -566,7 +615,7 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     if mode == "linear":
         # 单调主轴坐标的纵向曲率由 TPS 高度承载；
         # 恒定参考切向避免参数带发生内外翻转。
-        center = np.median(p, axis=0)
+        center = geometric_median(p)
         _, _, axes = np.linalg.svd(p - center, full_matrices=False)
         axial = (p - center) @ axes[0]
         ends = center + np.array([axial.min(), axial.max()])[:, None] * axes[0]
@@ -607,10 +656,11 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     lateral = np.sum(res_p * b_p, axis=1)
     normal_h = np.sum(res_p * n_p, axis=1)
 
-    # 第五步：拟合 Dornbusch 叶形，并用 BIC 选择截尖模型。
+    # 第五步：分段拟合。单侧区间的跨度只给出下界。
     prof = extract_width_profile(s_proj, lateral, length_obs)
     blade = fit_dornbusch_blade(
-        prof["s"], prof["w_obs"], length_obs, prior=prior, allow_tip_completion=cfg.allow_tip_completion
+        prof["s"], prof["w_obs"], length_obs, prior=prior, allow_tip_completion=cfg.allow_tip_completion,
+        one_sided=prof["one_sided"],
     )
 
     # 第六步：历史补全模式下延长中脉与 RMF，参见 Prévot 1991 / ADEL-Maize。
@@ -620,8 +670,9 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     # 全局物种轮廓不应裁掉仍被扫描观测到的叶缘，
     # 因此保留局部包络；缺少观测时才仅使用先验。
     width_s = np.r_[0.0, prof["s"], length_obs]
-    observed_width = 2.0 * np.maximum(prof["w_left"], prof["w_right"])
-    width_extra = np.maximum(observed_width - blade.width(prof["s"]), 0.0)
+    # 横坐标以中脉为零点，包含两端所需的最小对称参数域。它不是观测宽度。
+    domain_width = 2.0 * np.maximum(prof["w_left"], prof["w_right"])
+    width_extra = np.maximum(domain_width - blade.width(prof["s"]), 0.0)
     if mode in ("axis", "linear") and len(width_extra) >= 6:
         # 平滑分段分位数，避免噪声造成锯齿状叶缘。
         smooth_extra, _ = fit_pspline_gcv(prof["s"], width_extra, n_basis=8,
@@ -635,7 +686,13 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     tps_xy, tps_h = _aggregate_tps_bins(u_norm, v_norm, normal_h, cfg.max_tps_points, rng)
     tps = ThinPlateSplineGCV.fit(tps_xy, tps_h)
 
-    model = MaizeLeafModel(midrib_full, frame_full, blade, tps, length_obs, width_s, width_extra)
+    # 恢复扫描坐标。拟合缓存始终留在局部坐标系，不能就地旋转。
+    origin, basis, order = cache["world"]
+    midrib_world = BSpline(midrib_full.t, midrib_full.c @ basis.T + origin, midrib_full.k)
+    frame_world = MovingFrame(frame_full.s_grid, frame_full.T_grid @ basis.T,
+                              frame_full.B_grid @ basis.T, frame_full.N_grid @ basis.T)
+    p = cache["clean"][0][order]
+    model = MaizeLeafModel(midrib_world, frame_world, blade, tps, length_obs, width_s, width_extra)
     support_policy = restrict_to_scan_support(model, p) if cfg.conservative_support else None
     orientation = surface_orientation_diagnostics(model, 241, 61)
 
@@ -676,7 +733,20 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
     t_base = t_base / max(float(np.linalg.norm(t_base)), 1e-12)
     base_inclination_deg = float(np.degrees(np.arccos(np.clip(t_base[2], -1.0, 1.0))))
 
+    one_sided = int(prof["one_sided"].sum())
+    solved = all(fit["success"] for fit in blade.fits.values())
+    bounds = blade.fit_info["bounds"]
+    width_report = {key: prof[key].tolist() for key in
+                    ("bin_counts", "bin_index", "s", "q_low", "q_high", "w_obs", "w_left",
+                     "w_right", "one_sided", "uses_extreme")}
+    width_report.update(fits=blade.fits, selected=blade.completion_status,
+                        curve_width=blade.width(prof["s"]).tolist(),
+                        model_width=model.width(prof["s"]).tolist())
     traits = dict(
+        width_profile=width_report, width_one_sided_count=one_sided,
+        width_fit_success=solved, width_fit_bounds=",".join(bounds),
+        width_review_required=bool(one_sided or not solved or bounds or
+                                   blade.fit_info["data_rank"] < (6 if blade.length > length_obs else 5)),
         leaf_id=int(leaf_id) if leaf_id is not None else None,
         raw_points=len(points),
         fitted_points=len(p),
@@ -705,6 +775,7 @@ def fit_leaf(points, stem, normals=None, prior=None, cfg=None, leaf_id=None,
                                else getattr(blade, "completion_status", "legacy")),
         support_radius=float(support_radius),
         geometry_method=mode,
+        midrib_iterations=cache.get(("iterations", cfg.seed), {}),
         orientation_reversed_fraction=orientation["reversed_fraction"],
         minimum_normal_cosine=orientation["minimum_normal_cosine"],
     )

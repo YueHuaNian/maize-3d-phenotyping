@@ -63,6 +63,14 @@ class ViewerTests(unittest.TestCase):
         self.assertIsNone(info["midrib_gap_fraction"])
         self.assertIsNone(info["midrib_review_required"])
 
+    def test_refined_area_overrides_display_mesh_and_carries_review(self):
+        classes = {("p1", 2): {"surface_area": 1.25, "area_review_required": True}}
+        info = viewer.scene_to_plotly_payload(self.scene(), classes)["info"]
+        self.assertEqual(info["surface_area"], 1.25)
+        self.assertEqual(info["total_area"], 1.25)
+        self.assertTrue(info["leaves"][0]["area_review_required"])
+        self.assertEqual(viewer.scene_to_plotly_payload(self.scene())["info"]["total_area"], 1.)
+
     def test_offline_template_escapes_script_end_and_has_no_unfilled_tokens(self):
         """检查离线 JSON 防止提前结束脚本且模板占位符已填充。"""
         html = viewer.viewer_page({"label": "</script>"}, offline=True)

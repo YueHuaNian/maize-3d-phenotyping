@@ -9,7 +9,7 @@ Computes scale-consistent geometric phenotypes directly from frozen continuous l
   - Dimensionless pose invariants: tip gain g_i = (z_tip - z_base) / L_i, droop ratio
     d_i = (z_max - z_tip) / L_i, straightness xi_i = ||p_tip - p_base|| / L_i.
   - Three distinct area/optical quantities:
-      1) True surface area A_i = sum A_f
+      1) Mesh estimate of surface area A_i = sum A_f
       2) Element horizontal projected area A_h^elem = sum |n_f . e_z| A_f and ratio rho_i = A_h^elem / A_i
       3) Exact barycentric Z-buffer union projected area A_union (single-leaf & whole-plant) and
          visible area along 46 sky directions and five reference directions.
@@ -617,10 +617,78 @@ def _combine_leaf_meshes(meshes):
     return np.vstack(vertices), np.vstack(faces), np.concatenate(ids)
 
 
-def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_nv=31,
+TRAIT_GRID = (120, 31)
+AREA_TOLERANCE = 0.01
+# 4 次后 1905 × 481，下一层将超过 360 万个顶点。资源上限不代表达到精度。
+AREA_MAX_REFINEMENTS = 4
+
+
+def _cell_areas(xyz):
+    """每格按 leaf_mesh_grid 的对角线切分，返回面积与水平投影和。"""
+    a, b, c, d = xyz[:-1, :-1], xyz[1:, :-1], xyz[:-1, 1:], xyz[1:, 1:]
+    left = np.cross(b - a, c - a)
+    right = np.cross(b - c, d - c)
+    area = np.linalg.norm(left, axis=-1) + np.linalg.norm(right, axis=-1)
+    projection = np.abs(left[..., 2]) + np.abs(right[..., 2])
+    return 0.5 * np.stack((area, projection), axis=-1)
+
+
+def _refine_area_grid(model, grid):
+    """各区间对半分，只计算新增顶点。分块限制薄板样条距离矩阵的峰值内存。"""
+    nu, nv = (2 * n - 1 for n in grid.shape[:2])
+    fine = np.empty((nu, nv, 3))
+    fine[::2, ::2] = grid
+    s = np.linspace(0., model.length, nu)
+    v = np.linspace(-1., 1., nv)
+    rows_per_block = max(1, 2048 // nv)
+    stop = nu if model.open_tip else nu - 1
+    if not model.open_tip:
+        fine[-1] = grid[-1, 0]
+    for start in range(0, stop, rows_per_block):
+        rows = np.arange(start, min(start + rows_per_block, stop))
+        i, j = np.nonzero((rows[:, None] % 2) | (np.arange(nv) % 2))
+        fine[rows[i], j] = model.evaluate(np.column_stack((s[rows[i]], v[j])))
+    return fine
+
+
+def adaptive_leaf_area(model, vertices, nu, nv, *, tolerance=AREA_TOLERANCE,
+                       max_refinements=AREA_MAX_REFINEMENTS):
+    """沿用初始网格，逐叶检查两次三角剖分的差异。差异不是到真实叶面的误差界。"""
+    if not 0 < tolerance < 1 or max_refinements < 1 or min(nu, nv) < 2:
+        raise ValueError("Invalid area tolerance, refinement limit or initial grid")
+    if not model.open_tip:
+        # 扇形闭尖等价于末行顶点重合，第二个三角形面积为零。
+        vertices = np.vstack((vertices, np.repeat(vertices[-1:], nv - 1, axis=0)))
+    grid = vertices.reshape(nu, nv, 3)
+    coarse = _cell_areas(grid)
+    if not np.isfinite(coarse).all() or coarse[..., 0].sum() <= 0:
+        raise ValueError("Invalid initial surface area")
+    for level in range(1, max_refinements + 1):
+        grid = _refine_area_grid(model, grid)
+        fine = _cell_areas(grid)
+        area, projected = fine.sum(axis=(0, 1))
+        if not np.isfinite(area) or area <= 0 or not np.isfinite(projected):
+            raise ValueError("Invalid surface area during refinement")
+        # 每个粗格的四个子格先相加，再取差的绝对值，防止跨格抵消。
+        u, v = coarse.shape[:2]
+        blocks = fine.reshape(u, 2, v, 2, 2).sum(axis=(1, 3))
+        delta_a, delta_p = np.abs(blocks - coarse).sum(axis=(0, 1)) / area
+        if delta_a + delta_p <= tolerance:
+            break
+        coarse = fine
+    return {
+        "surface_area": float(area), "projected_area_element": float(projected),
+        "area_refinements": level, "area_grid_nu": grid.shape[0], "area_grid_nv": grid.shape[1],
+        "area_change_fraction": float(delta_a), "projection_change_per_area": float(delta_p),
+        "area_review_required": bool(delta_a + delta_p > tolerance),
+    }
+
+
+def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=TRAIT_GRID[0], mesh_nv=TRAIT_GRID[1],
                              margin_trim_frac=0.05, basal_span_frac=0.15,
                              zbuf_resolution=360, envelope_bins=25,
-                             include_turtle46=True, turtle_resolution=160):
+                             include_turtle46=True, turtle_resolution=160,
+                             area_tolerance=AREA_TOLERANCE, area_max_refinements=AREA_MAX_REFINEMENTS):
     """从单株冻结模型提取逐叶及整株几何表型。
 
     Extract all Stage D leaf-level and plant-level traits from one frozen plant output folder."""
@@ -658,10 +726,10 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         basal_ang = basal_surface_stem_leaf_angle(model, *stem, basal_span_frac=basal_span_frac)
 
         # 第二组表型：曲面面积、面元水平投影与单叶投影并集。
-        normals, areas = triangle_normals_and_areas(verts, faces)
-        surf_area = float(np.sum(areas))
-        proj_elem = _projected_area(normals, areas, (0.0, 0.0, 1.0))
-        proj_ratio = proj_elem / max(surf_area, 1e-12)
+        area_result = adaptive_leaf_area(model, verts, mesh_nu, mesh_nv,
+                                         tolerance=area_tolerance, max_refinements=area_max_refinements)
+        proj_elem = area_result["projected_area_element"]
+        proj_ratio = proj_elem / area_result["surface_area"]
         leaf_union_area, _, _ = rasterize_directional_exposure(
             verts, faces, np.full(len(faces), lid, dtype=np.int32),
             (0.0, 0.0, 1.0), resolution=260, per_leaf=False,
@@ -670,6 +738,7 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
 
         # 第三组表型：独立的面积加权方向信息熵。
         if include_entropy:
+            normals, areas = triangle_normals_and_areas(verts, faces)
             h_pit_b12, mean_pitch_deg = model_pitch_entropy(model, 12)
             h_b24 = normal_hemisphere_entropy(normals, areas, 24)
         else:
@@ -686,6 +755,10 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
             "leaf_id": lid,
             "raw_points": int(t_json.get("raw_points", 0)),
             "geometry_method": t_json.get("geometry_method", ""),
+            "selection_runner": t_json.get("selection_runner"),
+            "selection_margin": t_json.get("selection_margin"),
+            "selection_loss": t_json.get("selection_loss"),
+            "selection_review_required": t_json.get("selection_review_required"),
             "tip_completion_status": t_json.get("tip_completion_status", ""),
             "quality_passed": bool(t_json.get("quality_passed", q_json.get("passed", False))),
             "coverage_observed": cov_obs,
@@ -693,6 +766,10 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
             "coverage_extrapolated": cov_ext,
             "support_far_area_fraction": t_json.get("support_far_area_fraction", float("nan")),
             "support_review_required": bool(t_json.get("support_review_required", False)),
+            "width_review_required": t_json.get("width_review_required"),
+            "width_one_sided_count": t_json.get("width_one_sided_count"),
+            "width_fit_success": t_json.get("width_fit_success"),
+            "width_fit_bounds": t_json.get("width_fit_bounds"),
             "midrib_gap_fraction": gap,
             "midrib_review_required": gap > MIDRIB_GAP_LIMIT if gap is not None else None,
             "open_terminal_cross_section": bool(model.open_tip),
@@ -703,8 +780,7 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
             "observed_length": pose["observed_center_length"],
             "completed_length": pose["completed_center_length"],
             "max_width": float(t_json.get("max_width", float(np.max(model.width(np.linspace(0, model.length, 120)))))),
-            "surface_area": surf_area,
-            "projected_area_element": proj_elem,
+            **area_result,
             "projected_area_union": leaf_union_area,
             "projection_ratio": proj_ratio,
             "self_overlap_ratio": self_overlap_ratio,
@@ -802,6 +878,9 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=120, mesh_
         "plant_height": float(plant_height),
         "stem_height": float(stem_span),
         "total_leaf_area": total_leaf_area,
+        "area_review_leaf_count": sum(r["area_review_required"] for r in leaf_records),
+        "width_review_leaf_count": sum(bool(r["width_review_required"]) for r in leaf_records)
+                                   if all(r["width_review_required"] is not None for r in leaf_records) else None,
         "sum_projected_area_element": total_elem_proj,
         "canopy_union_area": canopy_union,
         "canopy_overlap_index": total_elem_proj / max(canopy_union, 1e-12),

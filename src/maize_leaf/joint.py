@@ -53,7 +53,8 @@ def joint_optimize_geometry(points, normals, midrib0, frame0, length0, s_proj0, 
     prof0 = extract_width_profile(s_proj0, lat_all, length0)
     if len(prof0["s"]) < 5:
         return midrib0, frame0, length0, s_proj0
-    blade0 = fit_dornbusch_blade(prof0["s"], prof0["w_obs"], length0, prior=prior, allow_tip_completion=False)
+    blade0 = fit_dornbusch_blade(prof0["s"], prof0["w_obs"], length0, prior=prior,
+                                  allow_tip_completion=False, one_sided=prof0["one_sided"])
     w_scale = max(blade0.w_max, 1e-6)
 
     # 沿纵向参数分层抽样，加速向量化优化。

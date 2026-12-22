@@ -80,6 +80,9 @@ class StageFIdeotypeIndexTests(unittest.TestCase):
 
     def test_report_uses_actual_sample_sizes_and_cli_parameters(self):
         plants, envelopes, leaves = _synthetic_dataset(n_plants=4)
+        for i, leaf in enumerate(leaves):
+            leaf["area_review_required"] = i == 0
+            leaf["width_review_required"] = i == 0
         script = Path(__file__).resolve().parents[1] / "scripts/compute_index.py"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -97,7 +100,8 @@ class StageFIdeotypeIndexTests(unittest.TestCase):
                 self.assertIn(token, html)
             report = json.loads((root / "index/index_report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["parameters"]["alpha"], .65)
-            self.assertEqual(report["n_review"], 2)
+            self.assertEqual(report["n_review"], 3)
+            self.assertIn("面积加密未达标、叶宽支撑或拟合", (root / "index/leaf_review.csv").read_text(encoding="utf-8"))
             self.assertEqual(len(report["plant_rankings"]), 4)
             self.assertNotIn("validations", report)
             self.assertIn("叶面支撑", (root / "index/leaf_review.csv").read_text(encoding="utf-8"))

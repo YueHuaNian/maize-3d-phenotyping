@@ -137,9 +137,11 @@ def annotate_review(leaf_rows, leaf_scores, plant_scores):
     """按几何质量与分类标记生成复核原因。"""
     for raw, leaf in zip(leaf_rows, leaf_scores, strict=True):
         leaf.update({k: raw.get(k) for k in (*CLASS_FIELDS, "pose_method", "midrib_gap_fraction",
-                                              "support_far_area_fraction")})
+                                              "support_far_area_fraction", "area_review_required", "width_review_required", "selection_review_required")})
         reasons = [label for flag, label in (
             ("midrib_review_required", "中脉缺口"), ("support_review_required", "叶面支撑"),
+            ("area_review_required", "面积加密未达标"), ("width_review_required", "叶宽支撑或拟合"),
+            ("selection_review_required", "曲面选模分歧"),
             ("classifier_disagreement", "两法分歧"), ("lopo_switched", "K-means 留株换类"),
             ("lda_lopo_switched", "LDA 留株换类"), ("ambiguous_r080", "原型距离接近"),
         ) if str(leaf.get(flag)).lower() in ("1", "true", "yes")]
@@ -246,7 +248,7 @@ def main():
         "surface_area", "quality_weight", "support_review_required",
         "support_far_area_fraction", "midrib_gap_fraction", "midrib_review_required",
         "pose_method", "pose_class", *CLASS_FIELDS,
-        "review_required", "review_reasons",
+        "area_review_required", "width_review_required", "selection_review_required", "review_required", "review_reasons",
     ]
     plant_fields = [
         "rank", "plant_id", "leaf_count", "support_review_leaf_count",
@@ -263,7 +265,7 @@ def main():
                          key=lambda r: (r["plant_id"], r["leaf_id"]))
     _write_csv(args.output / "leaf_review.csv", review_rows, [
         "plant_id", "leaf_id", "review_reasons", "pose_method", "pose_class", "cluster_kmeans",
-        "cluster_lda", "midrib_gap_fraction", "support_far_area_fraction",
+        "cluster_lda", "midrib_gap_fraction", "support_far_area_fraction", "area_review_required", "width_review_required", "selection_review_required",
     ])
     _write_csv(args.output / "plant_ideotype_index.csv", sorted(plant_scores, key=lambda r: r["rank"]), plant_fields)
 

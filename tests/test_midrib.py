@@ -6,10 +6,10 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from maize_leaf.geometry import (
-    clean_leaf_points, extract_midrib, geodesic_order, midrib_candidates, midrib_support,
+    clean_leaf_points, extract_midrib, geodesic_order, geometric_median, midrib_candidates, midrib_support,
 )
-from maize_leaf.quality import audit_model
-from maize_leaf.surface import ModelConfig, fit_leaf
+from maize_leaf.quality import _triangle_d2, audit_model, point_mesh_distances
+from maize_leaf.surface import ModelConfig, _select_geometry, fit_leaf
 
 
 def arched_leaf(*, raised_margin=True):
@@ -66,7 +66,12 @@ class MidribTests(unittest.TestCase):
         self.assertLess(np.linalg.norm(result["midrib"][-1] - tip), .02)
         gaps = {c["geometry_method"]: c["midrib_gap_fraction"]
                 for c in result["traits"]["geometry_candidates"]}
-        self.assertGreater(gaps["initial"], .05)
+        # 初始曲线可能沿高起叶缘连续前进。直接检验错认的末端与远端门禁。
+        candidates = {c["geometry_method"]: c for c in result["traits"]["geometry_candidates"]}
+        self.assertGreater(candidates["initial"]["distal_distance"], .1)
+        self.assertFalse(candidates["initial"]["midrib_supported"])
+        self.assertTrue(candidates["geodesic"]["midrib_supported"])
+        self.assertGreater(gaps["axis"], .05)
         self.assertEqual(gaps["geodesic"], 0.)
         audit = audit_model(result["model"], points)
         self.assertTrue(audit["passed"])
@@ -107,3 +112,69 @@ class MidribTests(unittest.TestCase):
             self.assertEqual(len(result["midrib_gaps_xyz"]), 2)
             np.testing.assert_allclose(result["midrib_gaps_xyz"][0], xyz[1:4] * scale)
             np.testing.assert_allclose(result["midrib_gaps_xyz"][1], xyz[5:8] * scale)
+
+    def test_horizontal_rotation_and_point_permutation(self):
+        raw, stem, _ = arched_leaf()
+        c, s = np.cos(.73), np.sin(.73)
+        rotation = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
+        offset = np.array([1.5, -2., .3])
+        order = np.random.default_rng(5).permutation(len(raw))
+        moved = raw[order] @ rotation.T + offset
+        np.testing.assert_allclose(geometric_median(moved),
+                                   geometric_median(raw) @ rotation.T + offset, atol=1e-10)
+        cfg = ModelConfig(conservative_support=True)
+        a = fit_leaf(raw, stem, cfg=cfg)
+        b = fit_leaf(moved, stem @ rotation.T + offset, cfg=cfg)
+        self.assertEqual(a["traits"]["geometry_method"], b["traits"]["geometry_method"])
+        for field in ("vertices", "midrib"):
+            np.testing.assert_allclose(a[field] @ rotation.T + offset, b[field], atol=1e-7)
+        np.testing.assert_allclose(a["width"], b["width"], atol=1e-7)
+        self.assertAlmostEqual(a["traits"]["selection_loss"], b["traits"]["selection_loss"], places=7)
+        self.assertEqual(b["quality"], audit_model(b["model"], clean_leaf_points(moved)[0]))
+
+    def test_limits_are_not_reported_as_convergence(self):
+        raw, stem, _ = arched_leaf()
+        info = {}
+        midrib_candidates(raw, stem, n_principal_iters=0, diagnostics=info)
+        self.assertEqual(info["principal_stop"], "iteration_limit")
+        self.assertEqual(info["principal_iterations"], 0)
+        if info["skeleton_resolved"]:
+            self.assertLessEqual(info["skeleton_shift"], .5 * info["skeleton_spacing"])
+        else:
+            self.assertEqual(info["skeleton_iterations"], 16)
+
+    def test_continuous_triangle_interior_edge_vertex_and_degenerate(self):
+        v = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [10., 10., 10.]])
+        p = np.array([[.3, .4, .1], [.6, .6, 0.], [-1., 0., 0.], [.3, .4, 0.]])
+        d = point_mesh_distances(p, v, np.array([[0, 1, 2]]))
+        np.testing.assert_allclose(d, [.1, np.sqrt(.02), 1., 0.], atol=1e-14)
+        d = point_mesh_distances(p, v, np.array([[0, 1, 1]]))
+        np.testing.assert_allclose(d, [np.sqrt(.17), .6, 1., .4])
+        with self.assertRaises(ValueError):
+            point_mesh_distances(p, v, [])
+
+    def test_pruned_mesh_distances_equal_exhaustive_search(self):
+        rng = np.random.default_rng(7)
+        v = rng.normal(size=(60, 3))
+        v[:3] *= 100
+        f = np.arange(60).reshape(-1, 3)
+        p = rng.normal(size=(530, 3))
+        expected = np.sqrt(np.min([_triangle_d2(p, np.broadcast_to(v[tri], (len(p), 3, 3)))
+                                   for tri in f], axis=0))
+        np.testing.assert_allclose(point_mesh_distances(p, v, f), expected, atol=1e-12)
+
+    def test_conflicting_resolutions_require_review_within_priority(self):
+        def candidate(mode, coarse, fine, supported=True):
+            return {"traits": dict(geometry_method=mode, coarse_loss=coarse, selection_loss=fine,
+                                   midrib_supported=supported, coarse_fit_passed=True)}
+        a = candidate("axis", .3, .2)
+        b = candidate("linear", .19, .21)
+        c = candidate("smoothed", .01, .01, False)
+        best = _select_geometry([c, b, a])["traits"]
+        self.assertEqual(best["geometry_method"], "axis")
+        self.assertTrue(best["selection_review_required"])
+        self.assertEqual(best["selection_rivals"], ["linear"])
+        self.assertAlmostEqual(best["selection_margin"], .01)
+        solo = _select_geometry([a])["traits"]
+        self.assertIsNone(solo["selection_margin"])
+        self.assertFalse(solo["selection_review_required"])

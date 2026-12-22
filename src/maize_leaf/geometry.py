@@ -29,12 +29,47 @@ def unit(v):
     return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
 
 
+def geometric_median(points, max_iter=64):
+    """平滑 Weiszfeld 迭代。距离下限与停止容差随点集尺度缩放。"""
+    x = points.mean(axis=0)
+    radius = np.linalg.norm(points - x, axis=1).max()
+    if radius == 0:
+        return x
+    tol = np.sqrt(np.finfo(float).eps) * radius
+    for _ in range(max_iter):
+        diff = points - x
+        w = 1. / np.maximum(np.linalg.norm(diff, axis=1), tol)
+        step = w @ diff / w.sum()
+        x = x + step
+        if np.linalg.norm(step) <= tol:
+            break
+    return x
+
+
+def radial_scale(points):
+    """以 98% 半径的两倍代替坐标轴包围盒，忽略外侧 2% 的远点。"""
+    radii = np.linalg.norm(points - geometric_median(points), axis=1)
+    return 2 * float(np.quantile(radii, .98))
+
+
+def horizontal_basis(direction, points):
+    """以实测水平方向和竖轴构成正交右手系，竖直退化时取最远水平点。"""
+    xy = direction[:2]
+    if np.linalg.norm(xy) < 1e-12:
+        offsets = points[:, :2] - points[:, :2].mean(axis=0)
+        xy = offsets[np.argmax(np.linalg.norm(offsets, axis=1))]
+    if np.linalg.norm(xy) < 1e-12:
+        return np.eye(3)
+    a, b = unit(xy)
+    return np.array([[a, -b, 0.], [b, a, 0.], [0., 0., 1.]])
+
+
 def _euclidean_clusters(points, normals=None):
     """精确去重后进行单次欧氏连通分量筛选，同时保留断片编号。
 
     Exact deduplication + single-pass Euclidean cluster filtering returning fragment labels.
 
-    Uses the 1%-99% quantile bounding-box diagonal D_rob so far stray outliers cannot inflate
+    Uses the robust radial diameter D_rob so far stray outliers cannot inflate
     the connection radius r = max(5.0 * spacing, 0.02 * D_rob) and absorb nearby detached noise.
     """
     _, uniq_idx = np.unique(points, axis=0, return_index=True)
@@ -45,7 +80,7 @@ def _euclidean_clusters(points, normals=None):
     tree = cKDTree(p)
     d2 = tree.query(p, k=min(2, len(p)))[0][:, -1]
     spacing = float(np.median(d2))
-    rob_diam = float(np.linalg.norm(np.quantile(p, 0.99, axis=0) - np.quantile(p, 0.01, axis=0)))
+    rob_diam = radial_scale(p)
     radius = max(spacing * 5.0, rob_diam * 0.02)
 
     g = tree.sparse_distance_matrix(tree, max_distance=radius, output_type="coo_matrix")
@@ -178,15 +213,18 @@ def fit_stem_centerline(points):
     nb = min(50, max(8, len(points) // 40))
     edges = np.linspace(z.min(), z.max(), nb + 1)
     nodes = np.asarray([
-        np.median(points[(z >= a) & (z <= b)], axis=0)
+        geometric_median(points[(z >= a) & (z <= b)])
         for a, b in zip(edges[:-1], edges[1:])
         if np.sum((z >= a) & (z <= b)) >= 3
     ])
     s = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(nodes, axis=0), axis=1))]
     # 收紧茎秆样条平滑自由度（n_basis<=8, lam>=0.1），抑制叶鞘局部噪声引起的切向摆动。
+    origin = nodes[0]
+    basis = horizontal_basis(nodes[-1] - origin, nodes)
     curve, lam = fit_pspline_gcv(
-        s, nodes, n_basis=min(8, max(4, len(nodes) - 2)), lam_bounds=(1e-1, 1e5)
+        s, (nodes - origin) @ basis, n_basis=min(8, max(4, len(nodes) - 2)), lam_bounds=(1e-1, 1e5)
     )
+    curve = BSpline(curve.t, curve.c @ basis.T + origin, curve.k)
     ss = np.linspace(0.0, s[-1], 160)
     sampled = curve(ss)
     return sampled, {"s": ss.tolist(), "xyz": sampled.tolist(), "spline": spline_dict(curve), "gcv_lambda": lam}
@@ -235,7 +273,7 @@ def reparameterize_arc_length(curve, n_samples=400):
     return arc_curve, float(s[-1])
 
 
-def project_points_to_curve(points, curve, s_max, n_init=300, n_newton=5):
+def project_points_to_curve(points, curve, s_max, n_init=300, n_newton=12):
     """以离散最近点初始化，再有限次牛顿迭代求曲线正交投影。
 
     Approximate nearest-curve projection with sampled initialization and finite Newton steps."""
@@ -245,17 +283,29 @@ def project_points_to_curve(points, curve, s_max, n_init=300, n_newton=5):
     s = grid_s[idx].copy()
 
     d1 = curve.derivative(1)
-    d2 = curve.derivative(2)
+    second_derivative = curve.derivative(2)
+    best = s.copy()
+    best_d2 = np.sum((curve(s) - points)**2, axis=1)
     for _ in range(n_newton):
         c = curve(s)
         c1 = d1(s)
-        c2 = d2(s)
+        c2 = second_derivative(s)
         diff = c - points
         f = np.sum(diff * c1, axis=1)
         fp = np.sum(c1 * c1, axis=1) + np.sum(diff * c2, axis=1)
-        step = np.where(np.abs(fp) > 1e-12, f / fp, 0.0)
-        s = np.clip(s - np.clip(step, -0.05 * s_max, 0.05 * s_max), 0.0, s_max)
-    return s
+        step = np.divide(f, fp, out=np.zeros_like(f), where=fp > 1e-12)
+        nxt = np.clip(s - np.clip(step, -0.05 * s_max, 0.05 * s_max), 0.0, s_max)
+        d2 = np.sum((curve(nxt) - points)**2, axis=1)
+        improve = d2 < best_d2
+        best[improve], best_d2[improve] = nxt[improve], d2[improve]
+        if np.max(np.abs(nxt - s), initial=0.) <= np.sqrt(np.finfo(float).eps) * s_max:
+            break
+        s = nxt
+    for end in (0., s_max):
+        d2 = np.sum((curve(end) - points)**2, axis=1)
+        best[d2 < best_d2] = end
+        best_d2 = np.minimum(best_d2, d2)
+    return best
 
 
 def _farthest_point_sample(points, m, seed=2026):
@@ -276,14 +326,14 @@ def _farthest_point_sample(points, m, seed=2026):
     return points[sel].copy()
 
 
-def l1_medial_skeleton(points, n_samples=180, n_iters=10, mu=0.15, seed=2026):
+def l1_medial_skeleton(points, n_samples=180, n_iters=16, mu=0.15, seed=2026, diagnostics=None):
     """通过 L1 中值收缩估计叶片骨架节点。
 
     L1-Medial Skeleton contraction (Huang et al. 2013, ACM TOG).
 
     Contracts the noisy, incomplete blade point cloud toward its 1D L1-median spine using
     locally weighted Weiszfeld attraction combined with directional linearity repulsion.
-    Uses 1%-99% robust bounding-box diagonal D_rob to prevent stray-outlier radius inflation.
+    Uses a robust radial diameter D_rob to prevent stray-outlier radius inflation.
     """
     rng = np.random.default_rng(seed)
     ref_idx = np.sort(rng.choice(len(points), min(len(points), 2400), replace=False))
@@ -293,13 +343,14 @@ def l1_medial_skeleton(points, n_samples=180, n_iters=10, mu=0.15, seed=2026):
 
     d_nn = cKDTree(Q).query(Q, k=2)[0][:, 1]
     spacing = float(np.median(d_nn))
-    q01, q99 = np.quantile(Q, [0.01, 0.99], axis=0)
-    diam = float(np.linalg.norm(q99 - q01))
-    if diam < 1e-12:
-        diam = float(np.linalg.norm(np.ptp(Q, axis=0)))
+    diam = radial_scale(Q)
+    if diam <= 0:
+        raise ValueError("Skeleton needs distinct reference points")
     h = max(0.12 * diam, 6.0 * spacing)
     h_max = max(0.24 * diam, h)
 
+    if n_iters < 1:
+        raise ValueError("Skeleton requires a positive iteration limit")
     for it in range(n_iters):
         if it > 0 and it % 2 == 0:
             h = min(h * 1.15, h_max)
@@ -337,8 +388,16 @@ def l1_medial_skeleton(points, n_samples=180, n_iters=10, mu=0.15, seed=2026):
                 r_vec = r_vec * (0.25 * h / r_norm)
             repulsion[i] = mu * sigma * r_vec
 
-        X = A + repulsion
-
+        updated = A + repulsion
+        shift = float(np.max(np.linalg.norm(updated - X, axis=1)))
+        X = updated
+        # 核半径还在变化时不能宣称固定点收敛。以半个采样间距为分辨率。
+        resolved = h >= h_max and shift <= .5 * spacing
+        if resolved:
+            break
+    if diagnostics is not None:
+        diagnostics.update(skeleton_iterations=it + 1, skeleton_shift=shift,
+                           skeleton_spacing=spacing, skeleton_resolved=bool(resolved))
     return X, spacing
 
 
@@ -347,7 +406,7 @@ def _section_midrib(points, stem, coordinate, *, bins=32, min_points=3, n_basis=
     """沿给定纵向坐标取截面中位点，从靠茎端开始拟合样条。"""
     edges = np.linspace(coordinate.min(), coordinate.max(), bins + 1)
     nodes = np.asarray([
-        np.median(points[(coordinate >= a) & (coordinate <= b)], axis=0)
+        geometric_median(points[(coordinate >= a) & (coordinate <= b)])
         for a, b in zip(edges[:-1], edges[1:])
         if np.sum((coordinate >= a) & (coordinate <= b)) >= min_points
     ])
@@ -417,7 +476,7 @@ def _geodesic_alternative(points, stem, curve, length, max_graph_points, seed):
     tree = cKDTree(points)
     spacing = step if graph_points is points else float(np.median(tree.query(points, k=2)[0][:, 1]))
     new_xyz = new_curve(np.linspace(0., new_length, MIDRIB_SAMPLES))
-    target = np.median(distal, axis=0)
+    target = geometric_median(distal)
     support = midrib_support(new_xyz, tree, spacing)
     if (np.linalg.norm(new_xyz[-1] - target) > support["midrib_distance_threshold"]
             or support["midrib_gap_fraction"] > MIDRIB_GAP_LIMIT):
@@ -426,10 +485,10 @@ def _geodesic_alternative(points, stem, curve, length, max_graph_points, seed):
     return (new_curve, new_length, projection, spacing, lam), target
 
 
-def extract_midrib(points, stem, max_graph_points=4500, n_principal_iters=2, seed=2026, stabilize=False):
+def extract_midrib(points, stem, max_graph_points=4500, n_principal_iters=8, seed=2026, stabilize=False):
     """提取单条中脉。独立测量时优先使用通过端点与连续支撑检查的测地曲线。"""
     if stabilize:
-        _, _, axes = np.linalg.svd(points - np.median(points, axis=0), full_matrices=False)
+        _, _, axes = np.linalg.svd(points - geometric_median(points), full_matrices=False)
         fallback = _section_midrib(points, stem, points @ axes[0], bins=24, min_points=6,
                                    n_basis=8, lam_bounds=(1., 1e4))
         if fallback is not None:
@@ -440,12 +499,13 @@ def extract_midrib(points, stem, max_graph_points=4500, n_principal_iters=2, see
     return curves.get("geodesic", curves["initial"])
 
 
-def midrib_candidates(points, stem, max_graph_points=4500, n_principal_iters=2, seed=2026):
+def midrib_candidates(points, stem, max_graph_points=4500, n_principal_iters=8, seed=2026, diagnostics=None):
     """返回中脉候选与可选的实测远端参照，供叶面选模比较。
 
     L1-Medial Skeleton (Huang et al. 2013) + Geodesic ordering + Principal Curve refinement."""
+    info = {} if diagnostics is None else diagnostics
     if len(points) >= 60:
-        skel, spacing = l1_medial_skeleton(points, seed=seed)
+        skel, spacing = l1_medial_skeleton(points, seed=seed, diagnostics=info)
         geo, _ = geodesic_order(skel, stem, k_nn=8)
         order = np.argsort(geo)
         skel_ord = skel[order]
@@ -454,7 +514,7 @@ def midrib_candidates(points, stem, max_graph_points=4500, n_principal_iters=2, 
         nb_s = min(28, max(8, len(skel_ord) // 4))
         edges_s = np.linspace(geo_ord[0], geo_ord[-1], nb_s + 1)
         nodes = np.asarray([
-            np.median(skel_ord[(geo_ord >= a) & (geo_ord <= b)], axis=0)
+            geometric_median(skel_ord[(geo_ord >= a) & (geo_ord <= b)])
             for a, b in zip(edges_s[:-1], edges_s[1:])
             if np.sum((geo_ord >= a) & (geo_ord <= b)) >= 1
         ])
@@ -462,7 +522,7 @@ def midrib_candidates(points, stem, max_graph_points=4500, n_principal_iters=2, 
         geo, spacing = geodesic_order(points, stem)
         edges = np.linspace(0.0, geo.max(), 11)
         nodes = np.asarray([
-            np.median(points[(geo >= a) & (geo <= b)], axis=0)
+            geometric_median(points[(geo >= a) & (geo <= b)])
             for a, b in zip(edges[:-1], edges[1:])
             if np.sum((geo >= a) & (geo <= b)) >= 2
         ])
@@ -486,15 +546,20 @@ def midrib_candidates(points, stem, max_graph_points=4500, n_principal_iters=2, 
     s_lo, s_hi = float(np.quantile(s_proj, 0.005)), float(np.quantile(s_proj, 0.995))
 
     nb = min(32, max(10, len(points) // 80))
-    for _ in range(n_principal_iters):
+    spacing = float(np.median(cKDTree(points).query(points, k=2)[0][:, 1]))
+    u = np.linspace(0., 1., MIDRIB_SAMPLES)
+    info.update(principal_iterations=0, principal_stop="iteration_limit", spacing=spacing)
+    for iteration in range(n_principal_iters):
+        previous = curve(length * u)
         edges = np.linspace(s_lo, s_hi, nb + 1)
         s_nodes, p_nodes = [], []
         for a, b in zip(edges[:-1], edges[1:]):
             mask = (s_proj >= a) & (s_proj <= b)
             if np.sum(mask) >= 3:
                 s_nodes.append(float(np.median(s_proj[mask])))
-                p_nodes.append(np.median(points[mask], axis=0))
+                p_nodes.append(geometric_median(points[mask]))
         if len(s_nodes) < 6:
+            info["principal_stop"] = "insufficient_bins"
             break
         s_nodes = np.asarray(s_nodes)
         p_nodes = np.asarray(p_nodes)
@@ -503,10 +568,15 @@ def midrib_candidates(points, stem, max_graph_points=4500, n_principal_iters=2, 
         curve, length = reparameterize_arc_length(curve)
         s_proj = project_points_to_curve(points, curve, length)
         s_lo, s_hi = 0.0, length
+        shift = float(np.max(np.linalg.norm(curve(length * u) - previous, axis=1)))
+        info.update(principal_shift=shift, principal_iterations=iteration + 1)
+        if shift <= .5 * spacing:
+            info["principal_stop"] = "sampling_resolution"
+            break
 
     # 骨架收缩可能丢失稀疏断开的叶尖，或令宽叶片折成环。
     # 因此需对照原始输入范围检查，不能只检查骨架本身。
-    _, _, axes = np.linalg.svd(points - np.median(points, axis=0), full_matrices=False)
+    _, _, axes = np.linalg.svd(points - geometric_median(points), full_matrices=False)
     axis = axes[0]
     axial_points = points @ axis
     axial_curve = curve(np.linspace(0.0, length, MIDRIB_SAMPLES)) @ axis
@@ -514,7 +584,10 @@ def midrib_candidates(points, stem, max_graph_points=4500, n_principal_iters=2, 
     steps = np.diff(axial_curve)
     backtrack = min(float(np.maximum(steps, 0).sum()), float(np.maximum(-steps, 0).sum()))
     fallback = _section_midrib(points, stem, axial_points)
-    if fallback is not None and (np.ptp(axial_curve) < 0.95 * span or backtrack > 0.08 * span):
+    use_axis = fallback is not None and (np.ptp(axial_curve) < 0.95 * span or backtrack > 0.08 * span)
+    info.update(initial_axis_fallback=bool(use_axis), axis_span=span, backtrack=backtrack,
+                projected_span=float(np.ptp(axial_curve)))
+    if use_axis:
         curve, length, lam = fallback
         s_proj = project_points_to_curve(points, curve, length)
 

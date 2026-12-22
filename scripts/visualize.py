@@ -95,7 +95,7 @@ def load_classifications(csv_path):
             **_float_fields(
                 row,
                 "stem_rel_height", "far_end_height_diff", "far_dz_norm", "far_end_stem_dist",
-                "projected_area_element", "coverage_observed", "coverage_extrapolated",
+                "surface_area", "projected_area_element", "coverage_observed", "coverage_extrapolated",
             ),
             semantic_reassigned=_parse_bool(row.get("semantic_reassigned")),
             **_float_fields(
@@ -111,7 +111,7 @@ def load_classifications(csv_path):
             lda_prediction=row.get("lda_prediction") or None,
             lda_max_probability=_parse_float(row.get("lda_max_probability")),
             **{k: _parse_bool(row.get(k)) if row.get(k) else None for k in (
-                "lda_lopo_switched", "classifier_disagreement", "classification_review_required")},
+                "lda_lopo_switched", "classifier_disagreement", "classification_review_required", "area_review_required")},
             cluster_kmeans_lopo_oof=row.get("cluster_kmeans_lopo_oof", "").strip(),
             lopo_switched=_parse_bool(row.get("lopo_switched")),
             distance_ratio_r=_parse_float(row.get("distance_ratio_r")),
@@ -154,6 +154,8 @@ def load_ideotype_indices(index_dir):
                 plant_id=pid,
                 leaf_id=lid,
                 review_required=_parse_bool(row.get("review_required")),
+                area_review_required=_parse_bool(row.get("area_review_required")),
+                surface_area=_parse_float(row.get("surface_area")),
                 review_reasons=row.get("review_reasons"),
                 pose_method=row.get("pose_method"),
                 **_float_fields(
@@ -442,13 +444,17 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
                         color=color, opacity=0.88, showlegend=True,
                     ))
 
+        # 优先使用表型阶段的积分值。只有重建时才回退到显示网格的面积。
+        area = next((r["surface_area"] for r in (cls_rec, leaf_idx, item["traits"])
+                     if r and r.get("surface_area") is not None), None)
         leaf_summaries.append(dict(
             leaf_id=lid,
             observed_length=item["traits"].get("observed_length"),
             completed_length=item["traits"].get("completed_length"),
             max_width=item["traits"].get("max_width"),
             form_factor_alpha=item["traits"].get("form_factor_alpha"),
-            surface_area=item["traits"].get("surface_area"),
+            surface_area=area,
+            area_review_required=any(r and r.get("area_review_required") for r in (cls_rec, leaf_idx)),
             fit_rmse=item["traits"].get("fit_rmse"),
             classification=cls_rec,
             ideotype=leaf_idx,
@@ -456,6 +462,13 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
             midrib_gap_fraction=item["traits"].get("midrib_gap_fraction"),
             midrib_review_required=item["traits"].get("midrib_review_required"),
             support_review_required=bool(item["traits"].get("support_review_required", False)),
+            width_review_required=item["traits"].get("width_review_required"),
+            selection_review_required=item["traits"].get("selection_review_required"),
+            selection_runner=item["traits"].get("selection_runner"),
+            selection_margin=item["traits"].get("selection_margin"),
+            width_one_sided_count=item["traits"].get("width_one_sided_count"),
+            width_fit_bounds=item["traits"].get("width_fit_bounds"),
+            width_fit_success=item["traits"].get("width_fit_success"),
             support_far_area_fraction=item["traits"].get("support_far_area_fraction"),
         ))
 
@@ -480,7 +493,7 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
     info = dict(scene["leaves"][0].get("traits", {})) if n_leaves == 1 else {}
     info.update(
         plant=scene["plant"], leaf_count=n_leaves,
-        total_area=float(sum(t.get("surface_area", 0.0) for t in trs)),
+        total_area=float(sum(t["surface_area"] or 0.0 for t in leaf_summaries)),
         mean_fit_rmse=float(np.mean([t.get("fit_rmse", 0.0) for t in trs])) if trs else 0.0,
         color_by=color_by if use_class else "region", has_classification=bool(classifications),
         class_counts=class_counts, n_ambiguous=n_ambiguous, n_lopo_switched=n_lopo_switched,
@@ -488,6 +501,7 @@ def scene_to_plotly_payload(scene, classifications=None, color_by="region",
         leaves=leaf_summaries,
     )
     if n_leaves == 1:
+        info["surface_area"] = leaf_summaries[0]["surface_area"]
         info["classification"] = leaf_summaries[0]["classification"]
         info["ideotype"] = leaf_summaries[0]["ideotype"]
         info["active_class"] = leaf_summaries[0]["active_class"]

@@ -22,8 +22,8 @@ class MaizeShapePrior:
 
     Species prior on dimensionless Dornbusch (2011) maize leaf shape parameters.
 
-    Configured engineering defaults can be empirically shrunk toward intact-leaf fits;
-    they are not a claim that each constant was directly measured in a cited paper.
+    Defaults are a fallback, not literature measurements. Batch estimates require
+    lower leave-one-plant-out predictive loss on eligible unpenalized fits.
     """
     xm_mean: float = 0.36
     xm_std: float = 0.10
@@ -73,42 +73,50 @@ class DornbuschBlade:
         return d
 
 
-def extract_width_profile(s_proj, lateral, length_obs, n_bins=32):
-    """沿中脉提取独立的左右半宽包络与观测支持信息。
-
-    Extract independent left/right half-width envelopes along arc length."""
-    edges = np.linspace(0.0, length_obs, n_bins + 1)
-    s_mid, w_left, w_right, counts = [], [], [], []
-    for a, b in zip(edges[:-1], edges[1:]):
-        sel = (s_proj >= a) & (s_proj <= b)
-        if np.sum(sel) < 6:
-            continue
-        lat = lateral[sel]
-        s_mid.append(0.5 * (a + b))
-        w_left.append(float(-np.quantile(lat, 0.02)))
-        w_right.append(float(np.quantile(lat, 0.98)))
-        counts.append(int(np.sum(sel)))
-    s_mid = np.asarray(s_mid)
-    w_left = np.maximum(np.asarray(w_left), 0.0)
-    w_right = np.maximum(np.asarray(w_right), 0.0)
-    # 优先用完整观测宽度；仅对侧缺失超过 75% 时，将完整侧半宽加倍。
-    w_sum = w_left + w_right
-    asym = np.abs(w_left - w_right) / np.maximum(np.maximum(w_left, w_right), 1e-9)
-    w_obs = np.where(asym > 0.75, 2.0 * np.maximum(w_left, w_right), w_sum)
-    center_shift = 0.5 * (w_right - w_left)
-    return dict(s=s_mid, w_left=w_left, w_right=w_right, w_obs=w_obs, center_shift=center_shift, counts=np.asarray(counts))
+WIDTH_BINS = 32
+MIN_SECTION_POINTS = 6
+EDGE_QUANTILE = 0.02
 
 
-def fit_dornbusch_blade(s_obs, w_obs, length_obs, prior=None, allow_tip_completion=True):
-    """以稳健 MAP 拟合叶宽轮廓，并在可辨识条件下估计未观测叶尖。
+def extract_width_profile(s_proj, lateral, length_obs, n_bins=WIDTH_BINS):
+    """分段记录扫描跨度和左右支撑。单侧分位区间只提供宽度下界。"""
+    s, y = np.asarray(s_proj, float), np.asarray(lateral, float)
+    if (s.ndim != 1 or y.shape != s.shape or not np.all(np.isfinite(s)) or
+            not np.all(np.isfinite(y)) or not np.isfinite(length_obs) or length_obs <= 0 or n_bins < 1):
+        raise ValueError("Invalid width coordinates or bin count")
+    valid = (s >= 0) & (s <= length_obs)
+    # 即使均匀分布，每段也要有足够点。真实缺口仍然跳过，不能跨越缺口拼点。
+    bins = min(n_bins, max(1, int(valid.sum()) // MIN_SECTION_POINTS))
+    edges = np.linspace(0., length_obs, bins + 1)
+    index = np.searchsorted(edges[1:-1], s[valid], side="right")
+    counts = np.bincount(index, minlength=bins)
+    used = np.flatnonzero(counts >= MIN_SECTION_POINTS)
+    vals = y[valid]
+    lo, hi = np.array([np.quantile(vals[index == i], [EDGE_QUANTILE, 1 - EDGE_QUANTILE])
+                       for i in used]).reshape(-1, 2).T
+    left, right = np.maximum(-lo, 0.), np.maximum(hi, 0.)
+    return dict(s=(edges[used] + edges[used + 1]) / 2, counts=counts[used],
+                bin_index=used, bin_counts=counts, q_low=lo, q_high=hi,
+                w_left=left, w_right=right, w_obs=hi - lo, center_shift=(lo + hi) / 2,
+                one_sided=(lo >= 0) | (hi <= 0),
+                uses_extreme=(counts[used] - 1) * EDGE_QUANTILE < 1)
 
-    Fit Dornbusch (2011) blade model via MAP soft-L1 least squares + identifiable tip inversion.
 
-    To avoid (L, c1) collinearity blow-up when the distal tip is truncated, the truncated model M1
-    anchors dimensionless shape parameters (xm, k_lig, c1, c2) tightly to the maize species prior
-    while solving for physical total length L >= L_obs from the observed distal width ratio, and
-    accepts M1 only under positive BIC evidence (delta BIC > 4, Kass & Raftery 1995).
-    """
+def _width_residual(prediction, span, one_sided):
+    """单侧区间 [span, +∞) 的有符号距离。双侧用点残差。"""
+    delta = prediction - span
+    return np.where(one_sided, np.minimum(delta, 0.), delta)
+
+
+def fit_dornbusch_blade(s_obs, w_obs, length_obs, prior=None, allow_tip_completion=True,
+                        *, one_sided=None, regularize=True):
+    """用带边界的稳健回归估计叶宽；仅用残差准则比较长度假设。"""
+    s_obs, w_obs = np.asarray(s_obs, float), np.asarray(w_obs, float)
+    one_sided = np.zeros_like(w_obs, dtype=bool) if one_sided is None else np.asarray(one_sided, bool)
+    if (s_obs.ndim != 1 or not s_obs.size or w_obs.shape != s_obs.shape or one_sided.shape != w_obs.shape
+            or not np.isfinite(length_obs) or length_obs <= 0 or not np.all(np.isfinite(s_obs))
+            or not np.all(np.isfinite(w_obs)) or np.any(w_obs < 0) or np.quantile(w_obs, .95) <= 0):
+        raise ValueError("Invalid or empty width profile")
     prior = prior or MaizeShapePrior()
     n = len(s_obs)
     w_max0 = float(np.quantile(w_obs, 0.95))
@@ -148,7 +156,9 @@ def fit_dornbusch_blade(s_obs, w_obs, length_obs, prior=None, allow_tip_completi
                 L = length_obs
                 w_max, xm, k_lig, c1, c2 = params
             pred = DornbuschBlade(L, w_max, xm, k_lig, c1, c2).width(s_obs)
-            data_res = (pred - w_obs) / scale
+            data_res = _width_residual(pred, w_obs, one_sided) / scale
+            if not regularize:
+                return data_res
             reg = prior_w * np.array([
                 (xm - prior.xm_mean) / prior.xm_std,
                 (k_lig - prior.klig_mean) / prior.klig_std,
@@ -157,14 +167,23 @@ def fit_dornbusch_blade(s_obs, w_obs, length_obs, prior=None, allow_tip_completi
             ])
             return np.r_[data_res, reg]
 
-        sol = least_squares(residuals, x0, bounds=(lb, ub), loss="soft_l1", f_scale=0.12, max_nfev=400)
+        options = dict(bounds=(lb, ub), loss="soft_l1", f_scale=0.12)
+        sol = least_squares(residuals, x0, max_nfev=400, **options)
+        retry = sol.status == 0
+        if retry:
+            sol = least_squares(residuals, sol.x, max_nfev=3600, **options)
         if free_length:
             blade = DornbuschBlade(*[float(v) for v in sol.x])
             k_params = 6
         else:
             blade = DornbuschBlade(float(length_obs), *[float(v) for v in sol.x])
             k_params = 5
-        err = (blade.width(s_obs) - w_obs) / scale
+        names = ("length", "w_max", "xm", "k_lig", "c1", "c2")[-k_params:]
+        blade.fit_info = dict(success=bool(sol.success), status=int(sol.status), retried=retry,
+                              evaluations=int(sol.nfev) + (400 if retry else 0),
+                              bounds=[key for key, flag in zip(names, sol.active_mask) if flag],
+                              data_rank=int(np.linalg.matrix_rank(sol.jac[:n])))
+        err = _width_residual(blade.width(s_obs), w_obs, one_sided) / scale
         rss = max(float(np.sum(err ** 2)), 1e-12)
         bic = n * np.log(rss / n) + k_params * np.log(n)
         # 最优值触及人为长度上界，并不能辨识实际缺失叶尖。
@@ -176,42 +195,65 @@ def fit_dornbusch_blade(s_obs, w_obs, length_obs, prior=None, allow_tip_completi
 
     blade_intact, bic_intact = _fit(free_length=False)
     blade_intact.completion_status = "disabled" if not allow_tip_completion else "not_supported"
-    if not allow_tip_completion or tip_ratio <= 0.22:
+    blade_intact.fits = {"fixed": blade_intact.fit_info}
+    if not allow_tip_completion or tip_ratio <= 0.22 or n <= 6:
         return blade_intact
 
     blade_ext, bic_ext = _fit(free_length=True)
-    # 仅当 delta BIC > 4 时延长叶长，证据阈值参见 Kass 与 Raftery 1995。
-    if bic_ext + 4.0 < bic_intact:
+    blade_ext.fits = blade_intact.fits
+    blade_ext.fits["free"] = blade_ext.fit_info
+    # 单侧下界与稳健惩罚破坏经典 BIC 的似然解释。只用作候选排序。
+    if all(f["success"] for f in blade_ext.fits.values()) and bic_ext + 4.0 < bic_intact:
         blade_ext.completion_status = "boundary_limited" if blade_ext.completion_at_length_bound else "estimated"
         return blade_ext
     return blade_intact
 
 
-def calibrate_prior_from_leaves(blades, base_prior=None, min_samples=10):
-    """从完整叶形估计经验先验，并向文献先验收缩。
+def _shape_vector(blade):
+    return np.array([blade.xm, blade.k_lig, blade.c1, blade.c2])
 
-    Empirical Bayes calibration shrinking toward literature maize prior (Dornbusch 2011)."""
-    lit = base_prior or MaizeShapePrior()
-    valid = [b for b in blades if 0.20 < b.xm < 0.55 and 1.2 < b.c1 < 3.2 and 0.65 <= b.form_factor <= 0.82]
-    n = len(valid)
-    if n < 3:
-        return lit
-    # 收缩权重 n/(n+min_samples) 防止小型含噪子集使先验塌缩。
-    w = n / (n + min_samples)
-    xm = np.array([b.xm for b in valid])
-    klig = np.array([b.k_lig for b in valid])
-    c1 = np.array([b.c1 for b in valid])
-    c2 = np.array([b.c2 for b in valid])
-    return MaizeShapePrior(
-        xm_mean=float(w * np.median(xm) + (1.0 - w) * lit.xm_mean),
-        xm_std=float(max(w * np.std(xm) + (1.0 - w) * lit.xm_std, 0.06)),
-        klig_mean=float(w * np.median(klig) + (1.0 - w) * lit.klig_mean),
-        klig_std=float(max(w * np.std(klig) + (1.0 - w) * lit.klig_std, 0.10)),
-        c1_mean=float(w * np.median(c1) + (1.0 - w) * lit.c1_mean),
-        c1_std=float(max(w * np.std(c1) + (1.0 - w) * lit.c1_std, 0.30)),
-        c2_mean=float(w * np.median(c2) + (1.0 - w) * lit.c2_mean),
-        c2_std=float(max(w * np.std(c2) + (1.0 - w) * lit.c2_std, 0.35)),
-    )
+
+def _plant_prior(vectors):
+    """各株等权，以株内中位数估计株间中心和离散程度。"""
+    center = np.median(vectors, axis=0)
+    scale = np.median(np.abs(vectors - center), axis=0) / 0.6744897501960817
+    if np.any(scale <= np.finfo(float).eps):
+        return None
+    return MaizeShapePrior(*map(float, np.column_stack((center, scale)).ravel()))
+
+
+def _prior_loss(prior, vector):
+    """对角正态预测损失（略去常量），用于同时比较中心与尺度。"""
+    mu = np.array([prior.xm_mean, prior.klig_mean, prior.c1_mean, prior.c2_mean])
+    sd = np.array([prior.xm_std, prior.klig_std, prior.c1_std, prior.c2_std])
+    return float(np.sum(np.log(sd) + .5 * ((vector - mu) / sd) ** 2))
+
+
+def calibrate_prior_from_leaves(by_plant, base_prior=None):
+    """只接收独立筛选过的无正则拟合。每次留整株，防止同株重复计权。"""
+    base = base_prior or MaizeShapePrior()
+    vectors = {plant: np.median([_shape_vector(b) for b in leaves], axis=0)
+               for plant, leaves in by_plant.items() if leaves}
+    report = dict(eligible_plants=len(vectors), eligible_leaves=sum(map(len, by_plant.values())),
+                  source="fallback", folds=[])
+    # 留出一株后至少三株，才有非平凡的中位数与中位绝对偏差。
+    if len(vectors) < 4:
+        report["reason"] = "insufficient_plants"
+        return base, report
+    candidate = _plant_prior(list(vectors.values()))
+    for plant, target in vectors.items():
+        train = [v for p, v in vectors.items() if p != plant]
+        estimate = _plant_prior(train)
+        if estimate is None or candidate is None:
+            report["reason"] = "zero_dispersion"
+            return base, report
+        report["folds"].append(dict(plant=plant, candidate=_prior_loss(estimate, target),
+                                    fallback=_prior_loss(base, target)))
+    if sum(f["candidate"] - f["fallback"] for f in report["folds"]) >= 0:
+        report["reason"] = "no_predictive_gain"
+        return base, report
+    report.update(source="plant_median_mad", reason="lower_held_plant_loss")
+    return candidate, report
 
 
 def extrapolate_midrib_and_frame(curve, frame, length_obs, length_total, n_grid=240):

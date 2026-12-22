@@ -120,7 +120,7 @@ function passes(l){
   case 'area':return l.support_review_required;
   case 'disagree':return r.classifier_disagreement;
   case 'lopo':return r.lopo_switched||r.lda_lopo_switched;
-  case 'review':return idx?.review_required||l.support_review_required||l.midrib_review_required
+  case 'review':return idx?.review_required||l.support_review_required||l.midrib_review_required||l.area_review_required||l.width_review_required||l.selection_review_required
     ||r.classification_review_required||r.ambiguous_r080||r.lopo_switched;
   default:return true;
  }
@@ -331,6 +331,15 @@ function renderSidebar(visible){
   ['外推面积占比',fmt(r.coverage_extrapolated == null ? null : 100*r.coverage_extrapolated,1)+'%'],['原始簇距离比 r',fmt(r.distance_ratio_r,3)],
   ['远离点云面积占比',percent(selected.support_far_area_fraction)]
  ]:null;
+ if(selRows && selected?.selection_review_required!=null){
+  selRows.push(['曲面选模分歧',selected.selection_review_required?'需要复核':'未标记'],
+   ['同级次选曲面',selected.selection_runner||'无'],['首选与次选损失差',fmt(selected.selection_margin,6)]);
+ }
+ if(selRows && selected?.width_one_sided_count!=null){
+  selRows.push(['单侧支撑段数',selected.width_one_sided_count],
+    ['叶宽拟合触界',selected.width_fit_bounds||'无'],
+    ['叶宽候选求解',selected.width_fit_success?'已停止于收敛条件':'有候选未收敛']);
+ }
  el('selectionInfo').innerHTML=selRows?'<div class="kv">'+selRows.map(([k,v])=>'<span>'+k+'</span><b>'+esc(v)+'</b>').join('')+'</div>':'点击曲面或卡片选叶。勾选“仅看选中叶”可单独检查。';
  el('listHeading').textContent=meta.has_classification?'叶片 · 按着生高度从上到下':'叶片 · 按叶号';
  const sorted=[...leaves].filter(passes).sort((a,b)=>
@@ -339,7 +348,7 @@ function renderSidebar(visible){
   const r=record(l), c=ci(pose(l)), selected=l.leaf_id===state.leaf, li=l.ideotype;
   const tags=[r.ambiguous_r080&&'边界',
     (r.lopo_switched||r.lda_lopo_switched)&&'留株换类',r.classifier_disagreement&&'两法分歧',
-    l.support_review_required&&'叶面待查',l.midrib_review_required&&'中脉缺口',
+    l.selection_review_required&&'曲面选模分歧',l.width_review_required&&'叶宽待查',l.support_review_required&&'叶面待查',l.midrib_review_required&&'中脉缺口',l.area_review_required&&'面积加密未达标',
     r.semantic_reassigned&&'语义调整'].filter(Boolean).map(v=>'<span class="tag">'+v+'</span>').join('');
   if(!l.classification)return '<button class="leaf-btn'+(selected?' selected':'')+'" data-leaf="'+l.leaf_id+'">'
    +'<span class="leaf-head">L'+l.leaf_id+' '+tags+'</span>中脉最长缺口 '+percent(l.midrib_gap_fraction)+'</button>';

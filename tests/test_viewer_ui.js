@@ -8,7 +8,7 @@ const vm = require('node:vm');
 const html = fs.readFileSync(path.join(__dirname, '../src/maize_leaf/viewer.html'), 'utf8');
 const script = html.split('<script>')[1].split('</script>')[0];
 const leaves = ['convergent', 'expanded', 'drooping'].map((key, i) => ({
-  leaf_id: i + 1, support_review_required:i===2, midrib_review_required:i===1, midrib_gap_fraction:i===1?.12:0,
+  leaf_id: i + 1, selection_review_required:i===1, support_review_required:i===2, midrib_review_required:i===1, midrib_gap_fraction:i===1?.12:0,
   ideotype: {leaf_index_il: 85 - 10 * i, s_angle: .9 - .1 * i, s_proj: .8, s_entropy: .75, s_far_dz: .85,
     review_required:i===1,
     ...(i===2?{}:{stem_leaf_angle_deg:20+25*i,theta_target_deg:24+12*i,theta_delta_deg:-4+13*i})},
@@ -121,6 +121,7 @@ async function check(offline) {
   assert.match(elements.get('selectionInfo').innerHTML, /远端高差/);
   assert.match(elements.get('selectionInfo').innerHTML, /单叶符合度 I_L/);
   assert.match(elements.get('selectionInfo').innerHTML, /K-means 整株留出.*舒展/);
+  assert.match(elements.get('selectionInfo').innerHTML, /曲面选模分歧/);
   assert.match(elements.get('selectionInfo').innerHTML, /最长中脉缺口占比.*12\.0%/);
   assert.match(elements.get('plantIndexInfo').innerHTML, /77\.4.*72\.1.*82\.7/);
   assert.match(elements.get('angleSummary').innerHTML,/L2 估计角.*45\.0°.*参考角.*36\.0°.*偏差.*\+9\.0°.*角度得分.*80\.0/);
