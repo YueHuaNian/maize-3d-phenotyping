@@ -140,6 +140,40 @@ class ViewerTests(unittest.TestCase):
             self.assertEqual((out / table.name).read_bytes(), table.read_bytes())
             self.assertEqual((out / report.name).read_bytes(), report.read_bytes())
 
+    def test_resolve_default_run_dir_picks_latest_complete_batch(self):
+        """默认目录缺失时自动选用最新完成批次，跳过未完成和归档目录。"""
+        import os
+
+        with tempfile.TemporaryDirectory() as temp:
+            outputs = Path(temp)
+            legacy = outputs / "maize_v2"
+            # 1) Create an older complete batch, a newer complete batch, an incomplete batch, and archive.
+            for name, state, mtime in (
+                ("old_run", "complete", 1000),
+                ("new_run", "complete", 2000),
+                ("bad_run", "running", 3000),
+            ):
+                models = outputs / name / "models"
+                leaf = models / "plant_1/leaves/leaf_01_surface.ply"
+                leaf.parent.mkdir(parents=True)
+                leaf.write_text("ply\n", encoding="utf-8")
+                manifest = models / "model_manifest.json"
+                manifest.write_text(json.dumps({"state": state}), encoding="utf-8")
+                os.utime(manifest, (mtime, mtime))
+            archived = outputs / "archive/archived_run/models"
+            leaf = archived / "plant_1/leaves/leaf_01_surface.ply"
+            leaf.parent.mkdir(parents=True)
+            leaf.write_text("ply\n", encoding="utf-8")
+            manifest = archived / "model_manifest.json"
+            manifest.write_text(json.dumps({"state": "complete"}), encoding="utf-8")
+            os.utime(manifest, (4000, 4000))
+
+            self.assertEqual(viewer.resolve_default_run_dir(outputs, legacy), outputs / "new_run")
+
+            # 2) Legacy maize_v2 directory takes precedence when present.
+            legacy.mkdir()
+            self.assertIsNone(viewer.resolve_default_run_dir(outputs, legacy))
+
 
 if __name__ == "__main__":
     unittest.main()

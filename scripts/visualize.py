@@ -861,6 +861,33 @@ def show_mpl(scene, args, classifications=None):
         plt.show()
 
 
+def resolve_default_run_dir(outputs_dir, default_root=DEFAULT_ROOT):
+    """默认旧目录缺失时，自动选用 outputs 下最新且已完成的完整批次目录。"""
+    if Path(default_root).is_dir():
+        return None
+    outputs_dir = Path(outputs_dir)
+    if not outputs_dir.is_dir():
+        return None
+    candidates = []
+    for child in outputs_dir.iterdir():
+        if not child.is_dir() or child.name.startswith(".") or child.name == "archive":
+            continue
+        models_dir = child / "models"
+        manifest_path = models_dir / "model_manifest.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            manifest = read_report(manifest_path)
+        except (OSError, ValueError):
+            continue
+        if manifest.get("state") == "complete" and scan_catalog(models_dir):
+            candidates.append((manifest_path.stat().st_mtime, child.name, child))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
+
+
 def main():
     """解析场景和后端选项，启动在线查看器或导出离线与静态结果。"""
     p = argparse.ArgumentParser(description="Interactive 3D visualizer with plant, single-leaf, and pose classification views")
@@ -903,6 +930,11 @@ def main():
     p.add_argument("--no-midrib", action="store_true")
     p.add_argument("--no-surface", action="store_true")
     args = p.parse_args()
+    if args.root is None and args.run_dir is None and not args.model and not args.input_root:
+        fallback = resolve_default_run_dir(DEFAULT_ROOT.parent, DEFAULT_ROOT)
+        if fallback is not None:
+            args.run_dir = fallback
+            print(f"未找到默认目录 {DEFAULT_ROOT}，自动使用最新完整批次: {fallback}", flush=True)
     args.root, args.classification_csv, args.index_dir = viewer_paths(
         args.root, args.run_dir, args.classification_csv, args.index_dir, default_root=DEFAULT_ROOT)
 
