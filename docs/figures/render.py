@@ -16,7 +16,7 @@ from matplotlib import font_manager
 import numpy as np
 from scipy.spatial import cKDTree
 from maize_leaf.io import discover, load_pair, read_csv
-from maize_leaf.geometry import _euclidean_clusters, clean_leaf_points, project_points_to_curve
+from maize_leaf.geometry import _euclidean_clusters, clean_leaf_points, geometric_median, project_points_to_curve
 from maize_leaf.morphology import extract_width_profile
 from maize_leaf.surface import MaizeLeafModel
 from maize_leaf.batch import verify_viewer_inputs, traits_metadata
@@ -28,9 +28,11 @@ parser.add_argument("run", type=Path)
 parser.add_argument("--models-root", type=Path, help="复用已有重建模型时指定模型目录")
 parser.add_argument("--qa", type=Path, help="审查脚本所在目录，可选")
 parser.add_argument("--font", default="Microsoft YaHei")
+parser.add_argument("--output", type=Path, help="将插图另存到指定目录，便于逐张核对")
 args = parser.parse_args()
 run = args.run.resolve()
-out = Path(__file__).resolve().parent
+out = args.output or Path(__file__).resolve().parent
+out.mkdir(parents=True, exist_ok=True)
 qa = run / "figure_checks"
 qa.mkdir(exist_ok=True)
 if args.qa:
@@ -166,6 +168,34 @@ def strip(i):
     assert mask.sum() == profile["counts"][i]
     return mask
 
+# 与 axis 候选使用同一主方向和三维几何中位点。仅在这里把主方向转到图的水平方向。
+assert record["geometry_method"] == "axis"
+view = np.linalg.svd(clean-geometric_median(clean), full_matrices=False)[2][:2].T
+if (center[-1]-center[0]) @ view[:, 0] < 0:
+    view[:, 0] *= -1
+if view[2, 1] < 0:
+    view[:, 1] *= -1
+xy = clean @ view
+boundary = np.linspace(xy[:, 0].min(), xy[:, 0].max(), 25)
+groups = [(xy[:, 0] >= a) & (xy[:, 0] <= b) for a, b in zip(boundary, boundary[1:])]
+assert min(mask.sum() for mask in groups) >= 6
+nodes = np.array([geometric_median(clean[mask]) for mask in groups]) @ view
+track = model.midrib(np.linspace(0, length, 240)) @ view
+fig, axes = plt.subplots(2, 1, figsize=(8.6, 7.2))
+fig.subplots_adjust(left=.05, right=.95, bottom=.065, top=.92, hspace=.32)
+for j, ax in enumerate(axes):
+    frame(ax, xy, ["①  按从左到右的位置分成 24 组", "②  根据 24 个中心点拟合一条平滑的线"][j], pad=.035)
+    if not j:
+        for k, mask in enumerate(groups):
+            ax.scatter(*xy[mask].T, s=4, color=jade if k % 2 else "#A5B9BF", lw=0)
+        ax.vlines(boundary[1:-1], *ax.get_ylim(), lw=.55, color=ink, alpha=.24)
+    else:
+        ax.scatter(*xy.T, s=3, color="#CEDDDD", lw=0)
+        ax.plot(*track.T, color=gold, lw=2.3)
+    ax.scatter(*nodes.T, color=ink, s=33, edgecolors="white", linewidths=.8, zorder=4)
+note("两图是同一片叶。左端靠近茎，每个深色圆点代表一组扫描点的中心。")
+save("axis")
+
 fig, (ax,) = page(10, 4.8)
 cloud = clean @ proj
 rib = model.midrib(np.linspace(0, length, 240)) @ proj
@@ -180,8 +210,32 @@ for i, letter, color in cuts:
     label_offset = (33, 49) if letter == "C" else (0, 24)
     ax.annotate(f"{letter}   第 {i+1} 段", xy=xy, xytext=label_offset, textcoords="offset points",
                 ha="center", color=color, weight="bold", arrowprops=dict(arrowstyle="-", color=color))
-note("深色点为叶基，橙线为给叶片分段的参考线。下一张图把三处彩色窄带横过来看。")
+note("深色点为叶基。沿橙线等分成 32 段，彩色的点分别属于第 3、10、30 段。")
 save("midrib")
+
+# 横坐标和纵坐标分别为每个点在自己最近位置处的横向、法向偏移。
+sel = strip(9)
+left, right = np.quantile(lateral[sel], [.02, .98])
+np.testing.assert_allclose([left, right], [profile["q_low"][9], profile["q_high"][9]])
+fig, (ax,) = page(8.6, 3.8)
+fig.subplots_adjust(left=.025, right=.975, top=.80, bottom=.13)
+ax.set_title(f"B 段   /   {sel.sum()} 个点横向分布有多宽？", pad=12, fontsize=16)
+ax.set(xlim=(-.117, .103), ylim=(-.043, .036))
+ax.set_axis_off()
+ax.axvspan(left, right, color="#ECF6F2")
+ax.axvline(0, color=ink, lw=1, ls="--")
+ax.scatter(lateral[sel], height[sel], s=21, lw=0, color=jade, alpha=.68)
+for x, label in [(left, f"左界  {left:.5f}"), (0, "参考中脉  0"), (right, f"右界  +{right:.5f}")]:
+    if x:
+        ax.vlines(x, -.027, .023, color=blue, lw=1.4)
+    ax.text(x, .029, label.replace("-", "−"), ha="center", va="center", fontsize=13,
+            color=blue if x else ink, bbox=dict(facecolor="white", edgecolor="none", pad=1.5))
+ax.annotate("", xy=(left, -.025), xytext=(right, -.025),
+            arrowprops=dict(arrowstyle="<->", color=blue, lw=1.8, shrinkA=0, shrinkB=0))
+ax.text((left+right)/2, -.036, f"扫描宽度  {right-left:.5f}", ha="center", va="center",
+        fontsize=14, color=blue, weight="bold", backgroundcolor="white")
+note("蓝线按横向位置的第 2 和第 98 百分位确定。点的上下起伏不计入这段宽度。")
+save("span")
 
 fig, axes = page(11, 3.4, 3)
 fig.subplots_adjust(left=.04, right=.96, top=.83, bottom=.22, wspace=.10)
