@@ -329,7 +329,7 @@ def basal_surface_stem_leaf_angle(model, stem_curve, stem_bounds, stem_z_sign,
     }
 
 
-def surface_curvature_fundamental_forms(model, nu=101, nv=31, margin_trim_frac=0.05, tip_trim_frac=0.04):
+def surface_curvature_fundamental_forms(model, nu=201, nv=61, margin_trim_frac=0.05, tip_trim_frac=0.04):
     """由第一、第二基本形式计算曲面曲率及 Willmore 泛函。
 
     Compute surface mean curvature H, Gaussian curvature K_G, and Willmore functional W = int H^2 dA.
@@ -358,15 +358,40 @@ def surface_curvature_fundamental_forms(model, nu=101, nv=31, margin_trim_frac=0
     return _fundamental_forms_from_grid(xyz, s_vals, v_vals)
 
 
+def _second_derivative_axis(arr, coords, axis):
+    """均匀网格用紧凑三点二阶中心差分（端点四点二阶单边），避免两次 np.gradient 的 2h 宽模板误差。"""
+    n = len(coords)
+    if n < 4:
+        return np.gradient(np.gradient(arr, coords, axis=axis, edge_order=2), coords, axis=axis, edge_order=2)
+    steps = np.diff(coords)
+    h = float(steps[0])
+    if h <= 0.0 or not np.allclose(steps, h, rtol=1e-6, atol=1e-12):
+        return np.gradient(np.gradient(arr, coords, axis=axis, edge_order=2), coords, axis=axis, edge_order=2)
+    sl = [slice(None)] * arr.ndim
+    out = np.empty_like(arr, dtype=float)
+    def take(idx):
+        s = list(sl)
+        s[axis] = idx
+        return arr[tuple(s)]
+    inv_h2 = 1.0 / (h * h)
+    s_mid = list(sl); s_mid[axis] = slice(1, -1)
+    out[tuple(s_mid)] = (take(slice(2, None)) - 2.0 * take(slice(1, -1)) + take(slice(None, -2))) * inv_h2
+    s0 = list(sl); s0[axis] = 0
+    out[tuple(s0)] = (2.0 * take(0) - 5.0 * take(1) + 4.0 * take(2) - take(3)) * inv_h2
+    s1 = list(sl); s1[axis] = -1
+    out[tuple(s1)] = (2.0 * take(-1) - 5.0 * take(-2) + 4.0 * take(-3) - take(-4)) * inv_h2
+    return out
+
+
 def _fundamental_forms_from_grid(xyz, s_vals, v_vals):
     """在规则参数网格上求导并积分平均曲率、总曲率和弯曲能。
 
     Exact first/second fundamental form curvature integration on a regular (nu, nv, 3) grid."""
     ds = np.gradient(xyz, s_vals, axis=0, edge_order=2)
     dv = np.gradient(xyz, v_vals, axis=1, edge_order=2)
-    dss = np.gradient(ds, s_vals, axis=0, edge_order=2)
+    dss = _second_derivative_axis(xyz, s_vals, axis=0)
     dsv = np.gradient(ds, v_vals, axis=1, edge_order=2)
-    dvv = np.gradient(dv, v_vals, axis=1, edge_order=2)
+    dvv = _second_derivative_axis(xyz, v_vals, axis=1)
 
     E = np.sum(ds * ds, axis=2)
     F = np.sum(ds * dv, axis=2)
@@ -779,7 +804,7 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=TRAIT_GRID
             "surface_support_mean": float(t_json.get("surface_support_mean", float("nan"))),
             "observed_length": pose["observed_center_length"],
             "completed_length": pose["completed_center_length"],
-            "max_width": float(t_json.get("max_width", float(np.max(model.width(np.linspace(0, model.length, 120)))))),
+            "max_width": float(t_json.get("max_width", float(np.max(model.width(np.linspace(0, model.length, 500)))))),
             **area_result,
             "projected_area_union": leaf_union_area,
             "projection_ratio": proj_ratio,
@@ -851,7 +876,7 @@ def extract_plant_phenotypes(plant_dir, include_entropy=True, mesh_nu=TRAIT_GRID
 
     turtle_totals = {}
     if include_turtle46:
-        # 使用中等网格密度（55x15）在 46 方向光栅化，速度提升 5 倍且与高密网格相对差异 <0.3%。
+        # 55x15 网格在 46 方向光栅化以兼顾耗时；与更密网格对照，s_light 最大绝对差约 0.025（见验证记录）。
         turtle_totals = compute_turtle_sky_46_exposure(
             *_combine_leaf_meshes(turtle_meshes),
             resolution=turtle_resolution,

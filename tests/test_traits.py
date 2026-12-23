@@ -134,6 +134,25 @@ class StageDMathTraitsTests(unittest.TestCase):
             res["willmore_bending_functional"], res["surface_interior_area"] / (R * R), delta=5e-3
         )
 
+    def test_compact_second_derivative_improves_high_frequency_curvature_accuracy(self):
+        """检查紧凑三点二阶差分对高频弯曲曲面的收敛精度显著优于 2h 宽模板。"""
+        # Smooth sinusoidal sheet z(x, y) = A * sin(k * x), exact H = |z''| / (2 * (1 + z'^2)^(3/2)).
+        A, k = 0.04, 24.0
+        s_vals = np.linspace(0.0, 1.0, 101)
+        v_vals = np.linspace(-0.2, 0.2, 21)
+        ss, vv = np.meshgrid(s_vals, v_vals, indexing="ij")
+        xyz = np.stack([ss, vv, A * np.sin(k * ss)], axis=2)
+        zp = A * k * np.cos(k * ss)
+        zpp = -A * k * k * np.sin(k * ss)
+        H_exact = np.abs(zpp) / (2.0 * (1.0 + zp * zp) ** 1.5)
+        jac_exact = np.sqrt(1.0 + zp * zp)
+        h_exact_mean = (
+            float(np.trapezoid(np.trapezoid(H_exact * jac_exact, v_vals, axis=1), s_vals, axis=0))
+            / float(np.trapezoid(np.trapezoid(jac_exact, v_vals, axis=1), s_vals, axis=0))
+        )
+        res = _fundamental_forms_from_grid(xyz, s_vals, v_vals)
+        self.assertLess(abs(res["mean_curvature_abs"] / h_exact_mean - 1.0), 0.015)
+
     def test_quarter_circle_total_midrib_curvature_and_scale_invariance(self):
         # Quarter circle arc of radius R has exact total absolute curvature K_mid = pi / 2 (independent of R).
         """检查四分之一圆弧总曲率及尺度不变性。"""
