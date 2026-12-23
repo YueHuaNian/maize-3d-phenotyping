@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -14,11 +15,11 @@ import matplotlib.pyplot as plt
 from matplotlib.collections import PolyCollection
 from matplotlib import font_manager
 import numpy as np
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, Delaunay, cKDTree
 from maize_leaf.io import discover, load_pair, read_csv
 from maize_leaf.geometry import _euclidean_clusters, clean_leaf_points, geometric_median, project_points_to_curve
 from maize_leaf.morphology import extract_width_profile
-from maize_leaf.surface import MaizeLeafModel
+from maize_leaf.surface import MaizeLeafModel, triangle_areas
 from maize_leaf.batch import verify_viewer_inputs, traits_metadata
 from maize_leaf.traits import load_stem_spline, stem_tangent_at_point, _basal_surface_tangent_from_grid
 from maize_leaf.ideotype import ideal_envelope_radius, ideal_leaf_targets_at_height
@@ -33,7 +34,7 @@ args = parser.parse_args()
 run = args.run.resolve()
 out = args.output or Path(__file__).resolve().parent
 out.mkdir(parents=True, exist_ok=True)
-qa = run / "figure_checks"
+qa = (out if args.output else run) / "figure_checks"
 qa.mkdir(exist_ok=True)
 if args.qa:
     sys.path.insert(0, str(args.qa))
@@ -377,3 +378,168 @@ for k,row in cs.items():
 ax.set(xlim=(-.02,1.09),ylim=(0,115),xlabel="叶基在茎秆上的相对高度",ylabel="茎叶角（度）")
 ax.legend(frameon=False,loc="upper right")
 save("targets")
+
+# 第 3 章。先用保留点和连续模型重算支撑区域，核对导出的逐点、逐面标签和面积。
+def scan_regions(leaf):
+    m = models[leaf]
+    prefix = folder / f"leaves/leaf_{leaf:02d}_"
+    rec = json.loads(Path(f"{prefix}traits.json").read_text(encoding="utf8"))
+    points = clean_leaf_points(plant.xyz[plant.labels == leaf])[0]
+    assert len(points) == rec["fitted_points"]
+    s = project_points_to_curve(points, m.midrib, m.length_obs)
+    _, b, n = m.frame.evaluate(s)
+    delta = points - m.midrib(s)
+    y = (delta * b).sum(axis=1)
+    h = (delta * n).sum(axis=1)
+    uv = np.column_stack([s, y])
+    nu, nv = 90, 25
+    sv, faces = m.mesh_grid(nu, nv)
+    vertices = m.evaluate(sv)
+    st, v = sv.T
+    lat = m.lateral_coordinate(st, v)
+    inside = Delaunay(uv).find_simplex(np.c_[st, lat], tol=1e-10) >= 0
+    tree = cKDTree(points)
+    d = np.median(tree.query(points, k=2)[0][:, 1])
+    radius = max(2.5*d, .75*max(m.blade.length/(nu-1), m.blade.w_max/(nv-1)))
+    np.testing.assert_allclose(radius, rec["support_radius"], atol=1e-9)
+    dist = tree.query(vertices)[0]
+    tags = np.where(inside & (st <= m.length_obs+1e-8), (dist > radius).astype(int), 2)
+    regions = tags[faces].max(axis=1)
+    ply = Path(f"{prefix}surface.ply").read_text(encoding="ascii").split("end_header")[1].strip().splitlines()
+    np.testing.assert_array_equal(tags, [int(row.split()[6]) for row in ply[:len(vertices)]])
+    np.testing.assert_array_equal(regions, [int(row.split()[-1]) for row in ply[len(vertices):]])
+    areas = np.bincount(regions, weights=triangle_areas(vertices, faces), minlength=3)
+    fractions = areas / areas.sum()
+    names = ("observed", "interpolated", "extrapolated")
+    np.testing.assert_allclose(fractions, [rec["area_fractions"][key] for key in names])
+    hull = ConvexHull(uv).vertices
+    return SimpleNamespace(m=m, points=points, s=s, y=y, h=h, hull=uv[np.r_[hull, hull[0]]],
+                           st=st, lat=lat, tags=tags, dist=dist, radius=radius,
+                           vertices=vertices, faces=faces, regions=regions, fractions=fractions)
+
+
+one, four = scan_regions(1), scan_regions(4)
+m4 = four.m
+L = m4.length_obs
+assert np.isclose(L, m4.length)
+station = 100*four.s/L
+outline = four.hull * [100/L, 1]
+order = np.sort(station)
+i_gap = np.argmax(np.diff(order))
+lo, hi = order[i_gap:i_gap+2]
+# 在实际 90 × 25 网格上选出正文追踪的三个位置，避免读图时混淆顶点和面片。
+p, q, r = 23*25+12, 82*25, 84*25+7
+np.testing.assert_array_equal(four.tags[[p, q, r]], [1, 2, 0])
+assert lo < 100*four.st[p]/L < hi and four.dist[q] < four.radius
+color_map = np.array(["#16876C", "#F2C14A", "#C63D52"])
+ochre, red = "#875306", color_map[2]
+
+
+def region_chart(title, ylabel, limits, ticks):
+    fig, (ax,) = page(8.5, 4.75)
+    fig.subplots_adjust(left=.15, right=.955, top=.80, bottom=.26)
+    fig.text(.055, .905, title, weight="bold", fontsize=16)
+    ax.set(xlim=limits, xticks=ticks, xlabel="从叶基沿参考中脉前进的位置（%）", ylabel=ylabel)
+    ax.tick_params(labelsize=11)
+    return fig, ax
+
+
+# 先对照原始点。被剔除的点也投到同一条参考中脉，仅用于解释缺口。
+raw4 = plant.xyz[plant.labels == 4]
+used4 = four.points
+excluded = raw4[cKDTree(used4).query(raw4)[0] > 1e-9]
+assert len(excluded) + len(used4) == len(raw4)
+se = project_points_to_curve(excluded, m4.midrib, L)
+ye = ((excluded-m4.midrib(se))*m4.frame.evaluate(se)[1]).sum(axis=1)
+fig, axes = plt.subplots(2, 1, figsize=(8.5, 7.3), sharex=True)
+fig.subplots_adjust(left=.15, right=.955, top=.918, bottom=.169, hspace=.43)
+for ax in axes:
+    ax.set(xlim=(-1, 101), xticks=range(0, 101, 20), ylabel="横向位置")
+    ax.tick_params(labelsize=11)
+    ax.axhline(0, lw=.8, color="#92AAA8", ls="--")
+    ax.axvspan(lo, hi, color="#FFF2CC")
+    ax.scatter(station, four.y, s=6, lw=0, color=ink, alpha=.68)
+axes[0].scatter(100*se/L, ye, marker="x", lw=1.1, s=23, color="#9D4773")
+axes[0].set_title(f"4 号叶原有 {len(raw4):,} 个点，叉号标出被剔除的 {len(excluded)} 个点", pad=10)
+ax.set_title(f"清理后保留 {len(used4):,} 个点，蓝线只包围这些点", pad=10)
+ax.set(ylim=(-.063, .079), yticks=[-.05, 0, .05], xlabel="从叶基沿参考中脉前进的位置（%）")
+ax.plot(*outline.T, lw=1.6, color=blue)
+ax.text((lo+hi)/2, .015, "没有保留点", ha="center", color=ochre, weight="bold")
+ax.text((lo+hi)/2, -.018, f"{lo:.2f}% 到 {hi:.2f}%", ha="center", color=ochre)
+note("两图用相同的横轴。黄色带标出清理后沿叶长方向最大的空缺。")
+save("scangap")
+
+fig, ax = region_chart("插值    /    估计空缺中间的叶面高度", "相对中脉的起伏", (-1, 61), range(0, 61, 10))
+ax.axvspan(lo, hi, color="#FFF2CC")
+ax.axhline(0, lw=.8, color="#92AAA8", ls="--")
+near = (np.abs(four.y) <= .01) & (station <= 60)
+ax.scatter(station[near], four.h[near], s=15, lw=0, color=ink, alpha=.58)
+ss = np.linspace(0, .60*L, 601)
+delta = m4.evaluate(np.c_[ss, ss*0])-m4.midrib(ss)
+relief = (delta*m4.frame.evaluate(ss)[2]).sum(axis=1)
+ax.plot(100*ss/L, relief, color=blue, lw=2.1)
+ps = four.st[p]
+ph = (four.vertices[p]-m4.midrib(ps)) @ m4.frame.evaluate(np.array([ps]))[2][0]
+np.testing.assert_allclose(ph, m4.tps.evaluate([[ps/L, 0]])[0], atol=1e-9)
+ax.scatter(100*ps/L, ph, s=105, color=color_map[1], edgecolor=ink, zorder=4)
+ax.annotate(f"P    高度约 {ph:.5f}", xy=(100*ps/L, ph), xytext=(.425, .82),
+            textcoords="axes fraction", ha="center", color=ochre, weight="bold",
+            arrowprops=dict(arrowstyle="-", color=ochre, shrinkB=6))
+note("蓝线是模型在横向位置 0 处的起伏。深色点只显示横向距离不超过 0.01 的扫描点。")
+save("interpolation")
+
+fig, ax = region_chart("外推    /    叶缘上有些位置超出了扫描范围", "横向位置", (88, 100.4), [88, 91, 94, 97, 100])
+ax.set(ylim=(-.054, .023), yticks=[-.04, -.02, 0, .02])
+# 从凸包的半平面方程取放大窗口内的上下界。截窗处不画虚假的凸包边。
+equations = ConvexHull(np.c_[station, four.y]).equations
+xs = np.unique(np.r_[88., outline[outline[:, 0] >= 88, 0]])
+def hull_y(sign):
+    a, b, c = equations[sign*equations[:, 1] > 0].T
+    return sign * np.min(-sign*(a[:, None]*xs + c[:, None])/b[:, None], axis=0)
+
+lower, upper = hull_y(-1), hull_y(1)
+ax.fill_between(xs, lower, np.minimum(.023, upper), color="#E8F0F9")
+visible = (station >= 88) & (four.y >= -.054) & (four.y <= .023)
+ax.scatter(station[visible], four.y[visible], s=10, lw=0, color=ink, alpha=.56)
+ax.plot(xs, lower, lw=1.8, color=blue)
+for index, label, xytext, color, marker in [
+        (q, "Q   轮廓外", (89.8, -.048), red, "D"), (r, "R   轮廓内", (98.45, -.031), jade, "o")]:
+    xy = 100*four.st[index]/L, four.lat[index]
+    ax.scatter(*xy, s=100, color=color, marker=marker, edgecolor="white", lw=1.2, zorder=5)
+    ax.annotate(label, xy=xy, xytext=xytext, ha="center", va="center", color=color, weight="bold",
+                bbox=dict(fc="white", ec="none", pad=2),
+                arrowprops=dict(arrowstyle="-", lw=1.5, color=color, shrinkB=6))
+note("放大第一张图的右端。深色点来自扫描，菱形 Q 和圆形 R 是重建网格上的两个顶点。")
+save("extrapolation")
+
+fig, axes = plt.subplots(2, 1, figsize=(8.5, 7.6))
+fig.subplots_adjust(left=.055, right=.945, top=.91, bottom=.135, hspace=.42)
+for ax, leaf, data in zip(axes, (1, 4), (one, four)):
+    # 每片叶单独定向以看清正面。保留深度顺序，面积始终在投影前计算。
+    a = data.vertices
+    view = np.linalg.svd(a-a.mean(axis=0), full_matrices=False)[2][:2].T
+    if (a[-1]-a[0]) @ view[:, 0] < 0:
+        view[:, 0] *= -1
+    if view[2, 1] < 0:
+        view[:, 1] *= -1
+    xy = a @ view
+    depth = a @ np.cross(*view.T)
+    idx = np.argsort(depth[data.faces].mean(axis=1))
+    frame(ax, xy, f"{leaf} 号叶", pad=.03)
+    ax.add_collection(PolyCollection(xy[data.faces[idx]], facecolors=color_map[data.regions[idx]],
+                                     linewidths=0, antialiased=False))
+    for j, label in enumerate(("观测", "插值", "外推")):
+        tx = .09+.32*j
+        ax.scatter(tx, -.088, marker="s", s=100, color=color_map[j], transform=ax.transAxes, clip_on=False)
+        ax.text(tx+.031, -.088, f"{label}  {data.fractions[j]:.2%}", transform=ax.transAxes, va="center",
+                weight="bold", fontsize=12)
+note("每片叶的左端靠近茎。比例按三维三角形的实际面积计算，图中两片叶分别缩放。")
+save("regions")
+
+# 输出第 3、7 章用到的量，供更新手册时逐项核对。
+affine = m4.tps.a @ [1, ps/L, 0]
+print("4 号叶缺口内剔除点数", np.count_nonzero((100*se/L > lo) & (100*se/L < hi)))
+print("P、Q、R 到最近点距离", four.dist[[p, q, r]], "支撑半径", four.radius)
+print("P 的平面项、弯曲项、起伏", affine, ph-affine, ph)
+print("4 号叶三类三角形数", np.bincount(four.regions))
+print("4 号叶三类面积", np.bincount(four.regions, weights=triangle_areas(four.vertices, four.faces)))

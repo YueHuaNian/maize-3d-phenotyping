@@ -54,11 +54,15 @@ $parts = for ($i=0; $i -lt $docs.Count; $i++) {
     $md = $md -replace '(?m)^\[[^\]]+\]\([^)]*\.py\)(?:[ \t]*·[ \t]*\[[^\]]+\]\([^)]*\))*[ \t]*\r?$',''
     $md = $md -replace '\[([^\]]+)\]\((?:\.\./)?(?:src|scripts|docs/figures)/[^)]*\.py\)','$1'
     $md = $md -replace '\[完整公式\]\([^)]+\)','完整公式见仓库第 07 章'
+    $md = $md -replace '\]\((?:docs/)?03-三维重建\.md#没有扫描点的地方叶面是怎么算出来的\)', '](#regions)'
+    $md = $md -replace '\]\(07-参数与依据\.md#怎样区分观测插值和外推\)', '](#region-math)'
     $html = (ConvertFrom-Markdown -InputObject $md).Html
     $html = $html -replace ' id="[^"]*"',''
     $html = $html.Replace('<h2>快速开始</h2>', '<h2 id="quickstart">快速开始</h2>')
     $html = $html.Replace('<h2>输入文件</h2>', '<h2 id="input-files">输入文件</h2>')
     $html = $html.Replace('<h2>把六片叶放回同一株</h2>', '<h2 id="canopy">把六片叶放回同一株</h2>')
+    $html = $html.Replace('<h2>没有扫描点的地方，叶面是怎么算出来的？</h2>', '<h2 id="regions">没有扫描点的地方，叶面是怎么算出来的？</h2>')
+    $html = $html.Replace('<h3>怎样区分观测、插值和外推</h3>', '<h3 id="region-math">怎样区分观测、插值和外推</h3>')
     $html = $html -replace 'href="[^"]*#(?:快速开始|%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B)"','href="#quickstart"'
     $html = $html -replace 'href="[^"]*01-[^"]+\.md#[^"]+">输入示例</a>', 'href="#input-files">输入示例</a>'
     $html = $html -replace 'href="[^"]*04-[^"]+\.md#[^"]+">绿线</a>', 'href="#canopy">绿线</a>'
